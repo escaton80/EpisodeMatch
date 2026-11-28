@@ -151,7 +151,11 @@ class CacheDatabase:
         if row is None:
             return None
         if row["expires_at"] is not None and row["expires_at"] < now:
-            self.delete(key)
+            # Audit v0.12.1 batch 5 (5.4): in read-only mode a delete would
+            # raise — report the miss instead (the entry stays until a
+            # writable connection purges it).
+            if not self._read_only:
+                self.delete(key)
             return None
         return json.loads(row["value"])
 

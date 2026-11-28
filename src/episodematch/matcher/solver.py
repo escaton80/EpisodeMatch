@@ -226,6 +226,21 @@ def solve_assignment(
     max_score = float(assignable.max()) or 1.0
     cost_matrix = (max_score - assignable).tolist()
 
+    # Audit v0.12.1 batch 2 (2.1): a multi-episode range span is bound to the
+    # file WINNING its start episode. The span never rides a different episode,
+    # and the follow-up episode is blocked only AFTER that win — a range file
+    # that loses E01 to a better file frees its follow-up for others.
+    range_spans: dict[int, tuple[int, int]] = {}
+    for row, candidate in enumerate(candidates):
+        if candidate.episode_end is None:
+            continue
+        hint = max(
+            (e.episode_hint for e in candidate.evidence if e.episode_hint is not None),
+            default=None,
+        )
+        if hint is not None and hint < candidate.episode_end:
+            range_spans[row] = (hint, candidate.episode_end)
+
     try:
         row_ind, col_ind, method = solve_assignment_costs(cost_matrix)
     except Exception as exc:  # noqa: BLE001 - solver failures must not crash the scan
@@ -233,6 +248,8 @@ def solve_assignment(
 
     solved = SolvedAssignment(method=method)
     assigned_rows: set[int] = set()
+    entries_by_row: dict[int, AssignmentEntry] = {}
+    entry_scores: dict[int, float] = {}
     for row, col in zip(row_ind, col_ind):
         assigned_rows.add(row)
         score = float(assignable[row, col])
@@ -251,12 +268,17 @@ def solve_assignment(
             )
             continue
         evidence_sorted = sorted(candidate.evidence, key=lambda item: item.score, reverse=True)
-        solved.entries.append(
+        episode_end = (
+            candidate.episode_end
+            if row in range_spans and episode == range_spans[row][0]
+            else None
+        )
+        entries_by_row[row] = (
                 AssignmentEntry(
                     file_path=candidate.file_path,
                     season=season,
                     episode=episode,
-                    episode_end=candidate.episode_end,
+                    episode_end=episode_end,
                     episode_title=episode_titles.get(episode),
                 confidence=max(0.0, min(max_confidence, score)),
                 methods=sorted({evidence.pillar.value for evidence in candidate.evidence}),
@@ -264,7 +286,35 @@ def solve_assignment(
                 evidence=list(candidate.evidence),
             )
         )
-        solved.total_score += score
+        entry_scores[row] = score
+
+    # Enforce won ranges: a file that won its range start covers the span's
+    # follow-up episodes — another file assigned to one of them is stripped.
+    won_followups: dict[int, int] = {}  # covered episode -> owning row
+    for row, (start, end) in range_spans.items():
+        if row in entries_by_row and entries_by_row[row].episode == start:
+            for covered_episode in range(start + 1, end + 1):
+                won_followups.setdefault(covered_episode, row)
+    for row in sorted(entries_by_row):
+        entry = entries_by_row[row]
+        owner_row = won_followups.get(entry.episode)
+        if owner_row is None or owner_row == row:
+            continue
+        del entries_by_row[row]
+        solved.unassigned.append(
+            UnassignedFile(
+                file_path=entry.file_path,
+                reason=(
+                    f"Episode S{season:02d}E{entry.episode:02d} is covered by multi-episode file "
+                    f"{candidates[owner_row].file_path.name} "
+                    f"(this file scored {entry.confidence:.2f} on it)"
+                ),
+                best_guess_episode=entry.episode,
+                best_guess_confidence=entry.confidence,
+            )
+        )
+    solved.entries = list(entries_by_row.values())
+    solved.total_score = sum(entry_scores[row] for row in entries_by_row)
 
     # Files whose best cell was not chosen by the solver (lost conflicts). The
     # best guess is reported from the RAW matrix, so a sub-threshold best match

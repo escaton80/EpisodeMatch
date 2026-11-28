@@ -4,7 +4,7 @@ Stages (in order, with early exit when confidence is already conclusive):
 
 1. **PROBE**  — ffprobe every ``.mkv`` in the folder (cached by path/size/mtime).
 2. **FAST**   — TheDiscDB fingerprint matching (MPLS/duration/size/segments).
-3. Season guide construction (TMDB, optionally enriched by IMDb).
+3. Season guide construction (TMDB; the IMDb episodes-scrape enrichment is retired).
 4. **SUBTITLES** — text subtitle extraction or PGS decode + OCR, scored against
    every episode (OpenSubtitles reference when a key is configured, else plot TF-IDF).
 5. **AUDIO** — Whisper transcription (only when no usable subtitles exist).
@@ -23,7 +23,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import TYPE_CHECKING, Callable, Sequence
 
 from episodematch.core.config import AppConfig
 from episodematch.core.database import CacheDatabase
@@ -55,13 +55,12 @@ from episodematch.matcher.credit_scorer import (
     score_episode_credits,
 )
 from episodematch.matcher.llm_arbiter import LlmArbiter, LlmSettings, merge_verdict_into_candidates
-from episodematch.matcher.solver import exclude_covered_episodes, solve_assignment
+from episodematch.matcher.solver import solve_assignment
 
 #: Review 1.3: placeholder titles contributors enter instead of a real name
 #: ("Episode 1", "Title 01", "Ep 3") must never override the TMDB title.
 _GENERIC_DISC_TITLE_RE = re.compile(r"^(?:episode|title|ep)\.?\s*\d{1,3}$", re.IGNORECASE)
 from episodematch.matcher.text_scorer import build_reference_line_weights, score_episode
-from episodematch.providers.imdb_scraper import ImdbScraper
 from episodematch.providers.opensubtitles import OpenSubtitlesClient, compute_opensubtitles_hash
 from episodematch.providers.thediscdb import (
     LocalDiscDbImporter,
@@ -72,6 +71,9 @@ from episodematch.providers.thediscdb import (
     score_disc_layout,
 )
 from episodematch.providers.tmdb_client import TmdbClient
+
+if TYPE_CHECKING:
+    from episodematch.providers.imdb_scraper import ImdbScraper  # noqa: F401 - retired, annotation only
 
 logger = logging.getLogger(__name__)
 
@@ -194,9 +196,9 @@ class Pipeline:
         return self._tmdb
 
     def _imdb_client(self) -> ImdbScraper | None:
-        if self._imdb is not None:
-            return self._imdb
-        self._imdb = ImdbScraper(self._database)
+        # Retired: the IMDb episodes scrape no longer runs anywhere (see
+        # _build_season_guide). Kept as a thin accessor only so the injected
+        # reference (and any future caller) does not break.
         return self._imdb
 
     def _osdt_client(self) -> OpenSubtitlesClient | None:
@@ -462,11 +464,12 @@ class Pipeline:
         # Stage 8: solve
         self._progress(PipelineStage.SOLVE, "Solving global assignment…")
         candidates = [candidate for _mkv, candidate in probed]
-        # Review 1.1: episodes covered by a range candidate (E01-E02) cannot be
-        # assigned to another file.
-        episode_numbers = exclude_covered_episodes(
-            [episode.episode for episode in guide.episodes], candidates
-        )
+        # Audit v0.12.1 batch 2 (2.1): range spans are enforced inside the
+        # solver (bound to WINNING the start episode) — the previous
+        # pre-assignment exclusion blocked a follow-up episode even when the
+        # range file lost its start to a better match, leaving the episode
+        # permanently unassignable.
+        episode_numbers = [episode.episode for episode in guide.episodes]
         titles = {episode.episode: episode.title for episode in guide.episodes}
         # Review 1.3: disc title precedence for the solver's episode_title.
         for episode, (_candidate, disc_title) in self._disc_episode_titles.items():
@@ -727,12 +730,9 @@ class Pipeline:
         except EpisodeMatchError as exc:
             self._report(report, "*", "tmdb", "failed", str(exc))
             return None
-        try:
-            imdb = self._imdb_client()
-            if imdb is not None:
-                guide = imdb.enrich_season_guide(guide, imdb.fetch_series_id_for_guide(guide))
-        except EpisodeMatchError as exc:
-            logger.info("IMDb enrichment skipped: %s", exc)
+        # The IMDb episodes-scrape enrichment is retired (user request): the
+        # guide comes from TMDB alone — the scrape nearly always died in IMDb's
+        # HTTP-202 bot protection and only added noise to every scan log.
         return guide
 
     def _all_conclusive(
@@ -746,13 +746,30 @@ class Pipeline:
         threshold = self._config.matching.auto_accept_confidence
         if not probed:
             return False
-        return all(
-            any(
-                evidence.pillar is Pillar.DISC_DB and evidence.score >= threshold
-                for evidence in candidate.evidence
+        guide_episodes = {episode.episode for episode in guide.episodes}
+        hints: list[int] = []
+        for _mkv, candidate in probed:
+            best = max(
+                (e.score for e in candidate.evidence if e.pillar is Pillar.DISC_DB),
+                default=0.0,
             )
-            for _mkv, candidate in probed
-        )
+            if best < threshold:
+                return False
+            hint = max(
+                (
+                    e.episode_hint
+                    for e in candidate.evidence
+                    if e.pillar is Pillar.DISC_DB and e.score >= threshold and e.episode_hint is not None
+                ),
+                default=None,
+            )
+            if hint is None or hint not in guide_episodes:
+                return False
+            hints.append(hint)
+        # Audit v0.12.1 batch 2 (2.3): the fast path is only honest when the
+        # hints form a UNIQUE assignment — two files hinting the same episode
+        # cannot both be right, so the other pillars must still run.
+        return len(set(hints)) == len(hints)
 
     def _stage_subtitles(
         self,
@@ -882,6 +899,10 @@ class Pipeline:
         languages always come first. Native conversions (text tracks and the
         SubtitleEdit CLI) outrank the capped Python OCR fallback.
         """
+        # Audit v0.12.1 batch 2 (2.4): an empty preferred-language transcript
+        # must not outrank a populated fallback track — discard empty ones
+        # BEFORE the language-first ranking.
+        transcripts = [transcript for transcript in transcripts if transcript.lines]
         if not transcripts:
             return None
         from episodematch.core.languages import to_osdt_language

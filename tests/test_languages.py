@@ -106,7 +106,13 @@ def _entry(subtitle_id: str, language: str, file_id: int, downloads: int = 10, *
 
 def _make_client(handler) -> OpenSubtitlesClient:
     transport = httpx.MockTransport(handler)
-    return OpenSubtitlesClient("test-key", client=httpx.Client(transport=transport))
+    return OpenSubtitlesClient(
+        "test-key",
+        client=httpx.Client(transport=transport),
+        # audit 1.1: downloads run on the separate credential-free client —
+        # share the same mock transport so the fixtures keep working
+        download_client=httpx.Client(transport=transport),
+    )
 
 
 class TestOpenSubtitlesLanguageVerification:
@@ -127,7 +133,7 @@ class TestOpenSubtitlesLanguageVerification:
                 assert "languages=de" in str(request.url)
                 return httpx.Response(200, json={"data": [fr_entry, de_entry]})
             if path == "/api/v1/download":
-                return httpx.Response(200, json={"link": "http://test/ref.srt", "release": "r"})
+                return httpx.Response(200, json={"link": "https://www.opensubtitles.org/ref.srt", "release": "r"})
             if path == "/ref.srt":
                 return httpx.Response(200, content=_SRT_BYTES)
             return httpx.Response(404)
@@ -160,7 +166,7 @@ class TestOpenSubtitlesLanguageVerification:
                 entry["attributes"].pop("language")
                 return httpx.Response(200, json={"data": [entry]})
             if path == "/api/v1/download":
-                return httpx.Response(200, json={"link": "http://test/ref.srt"})
+                return httpx.Response(200, json={"link": "https://www.opensubtitles.org/ref.srt"})
             if path == "/ref.srt":
                 return httpx.Response(200, content=_SRT_BYTES)
             return httpx.Response(404)
@@ -198,7 +204,7 @@ class TestOpenSubtitlesLanguageVerification:
             if path == "/api/v1/download":
                 assert request.method == "POST", "OSDT /download requires POST"
                 assert "file_id=222" in str(request.url)
-                return httpx.Response(200, json={"link": "http://test/ref.srt"})
+                return httpx.Response(200, json={"link": "https://www.opensubtitles.org/ref.srt"})
             if path == "/ref.srt":
                 return httpx.Response(200, content=_SRT_BYTES)
             return httpx.Response(404)
@@ -217,7 +223,7 @@ class TestOpenSubtitlesLanguageVerification:
             if path == "/api/v1/subtitles":
                 return httpx.Response(200, json={"data": [legacy_entry]})
             if path == "/api/v1/download":
-                return httpx.Response(200, json={"link": "http://test/ref.srt"})
+                return httpx.Response(200, json={"link": "https://www.opensubtitles.org/ref.srt"})
             if path == "/ref.srt":
                 return httpx.Response(200, content=_SRT_BYTES)
             return httpx.Response(404)
@@ -253,7 +259,7 @@ class TestOpenSubtitlesThrottling:
                 if len(download_calls) == 1:
                     # First attempt throttled with a 1-second window.
                     return httpx.Response(429, headers={"x-ratelimit-reset": "1"})
-                return httpx.Response(200, json={"link": "http://test/ref.srt"})
+                return httpx.Response(200, json={"link": "https://www.opensubtitles.org/ref.srt"})
             if path == "/ref.srt":
                 return httpx.Response(200, content=_SRT_BYTES)
             return httpx.Response(404)
@@ -322,7 +328,7 @@ class TestOpenSubtitlesThrottling:
             if path == "/api/v1/download":
                 downloads_attempted.append(str(request.url))
                 state["file_id"] += 1
-                return httpx.Response(200, json={"link": f"http://test/ref{state['file_id']}.srt"})
+                return httpx.Response(200, json={"link": f"https://www.opensubtitles.org/ref{state['file_id']}.srt"})
             if path.endswith("ref1.srt"):
                 return httpx.Response(200, content=b"<html>not a subtitle</html>")  # 0 lines
             if path.endswith("ref2.srt"):

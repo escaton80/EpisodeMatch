@@ -50,7 +50,19 @@ def compute_audio_windows(
     When the duration is unknown, only window 1 is returned at its nominal position.
     """
     windows: list[tuple[float, float]] = []
-    first = (max(0.0, window_1_start), max(0.0, window_1_end))
+    # Audit v0.12.1 batch 5 (5.5b): window 1 must live INSIDE the file — for
+    # short media the nominal 150-270 s window sits beyond EOF. Clamp to the
+    # usable range; if the nominal window starts past the end, probe from the
+    # file start instead. Unknown duration keeps the nominal window.
+    first_start = max(0.0, window_1_start)
+    first_end = max(0.0, window_1_end)
+    if duration_seconds and duration_seconds > 0:
+        usable_end = max(0.0, duration_seconds - 2.0)
+        first_end = min(first_end, usable_end)
+        first_start = min(first_start, first_end)
+        if first_start >= first_end:
+            first_start = 0.0
+    first = (first_start, first_end)
     if first[1] > first[0]:
         windows.append(first)
     if duration_seconds and duration_seconds > 60.0:

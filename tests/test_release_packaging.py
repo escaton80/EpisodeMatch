@@ -57,6 +57,17 @@ class TestUnknownTopLevelExecutableGuard:
         (tmp_path / "_internal").mkdir()
         assert build_exe.find_forbidden_tools(tmp_path, allowed_top_level={"episodematch.exe"}) == []
 
+    def test_nested_unknown_exe_is_flagged(self, tmp_path: Path) -> None:
+        """Audit v0.12.1 batch 5 (5.5d): unknown executables are flagged at ANY
+        depth — a stray third-party EXE nested in _internal/ would otherwise
+        ship silently inside the release archive."""
+        internal = tmp_path / "_internal"
+        internal.mkdir()
+        (tmp_path / "EpisodeMatch.exe").write_bytes(b"MZ")
+        (internal / "thirdparty.exe").write_bytes(b"MZ")
+        found = build_exe.find_forbidden_tools(tmp_path, allowed_top_level={"EpisodeMatch.exe"})
+        assert [p.name for p in found] == ["thirdparty.exe"]
+
     def test_without_allowed_set_behaves_like_before(self, tmp_path: Path) -> None:
         # legacy callers (no allowed_top_level) keep the exact-name-only behavior
         (tmp_path / "stray_tool.exe").write_bytes(b"MZ")

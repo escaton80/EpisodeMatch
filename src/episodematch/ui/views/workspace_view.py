@@ -368,6 +368,7 @@ class WorkspaceView(QWidget):
             return
         folder = Path(folder_text)
         options = self._build_scan_options()
+        self._invalidate_stale_results()
         self._set_scan_running(True)
         self._progress.setVisible(True)
         self._progress_caption.setVisible(True)
@@ -470,8 +471,18 @@ class WorkspaceView(QWidget):
         self.scan_finished.emit(scan_report)
         self.files_available.emit([candidate.file_path for candidate in scan_report.candidates])
 
+    def _invalidate_stale_results(self) -> None:
+        """Audit v0.12.1 batch 4 (4.3): a new scan invalidates the previous
+        report — stale rename/tag actions must not touch the OLD folder's
+        files while (or after) a new scan runs or fails."""
+        self._context.last_report = None
+        self._rename_button.setEnabled(False)
+        self._tag_button.setEnabled(False)
+        self._table.setRowCount(0)
+
     def _on_scan_failed(self, message: str) -> None:
         self._set_scan_running(False)
+        self._invalidate_stale_results()
         self._show_banner("error", message)
 
     def _on_cancel_scan(self) -> None:
@@ -562,9 +573,22 @@ class WorkspaceView(QWidget):
         self._rename_worker.failed.connect(self._on_rename_failed)
         self._rename_worker.start()
 
-    def _on_rename_done(self, count: int) -> None:
+    def _on_rename_done(self, applied: list) -> None:
+        """Rename finished: repoint the shared assignment entries to the new
+        paths (audit 4.1 — like the CLI does) and refresh the table, otherwise
+        "Write MKV titles" targets the vanished old file names."""
+        count = len(applied)
+        repointed = 0
+        if applied and self._context.last_report is not None:
+            from episodematch.postprocess.renamer import repoint_entries
+
+            repointed = repoint_entries(self._context.last_report.assignment.entries, applied)
+            self._fill_results(self._context.last_report)
         self._rename_button.setEnabled(True)
-        self._show_banner("success", f"Renamed {count} files. Undo via journal in {self._context.config.undo_dir}.")
+        message = f"Renamed {count} files. Undo via journal in {self._context.config.undo_dir}."
+        if repointed:
+            message += f" {repointed} entry path(s) updated."
+        self._show_banner("success", message)
 
     def _on_rename_failed(self, message: str) -> None:
         self._rename_button.setEnabled(True)

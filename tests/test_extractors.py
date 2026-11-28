@@ -124,6 +124,26 @@ class TestVttParser:
         lines = parse_vtt(vtt)
         assert len(lines) == 1 and lines[0].text == "Hi"
 
+    def test_minutes_seconds_cues_are_parsed(self) -> None:
+        """Audit v0.12.1 batch 5 (5.2): `MM:SS.mmm` cues are valid WebVTT —
+        the old parser delegated them to the SRT regex (which requires hours)
+        and silently dropped every cue."""
+        vtt = "WEBVTT\n\n00:01.000 --> 00:02.000\nHello VTT\n\n00:05.500 --> 00:06.250\nSecond cue\n"
+        lines = parse_vtt(vtt)
+        assert len(lines) == 2
+        assert lines[0].start_seconds == pytest.approx(1.0)
+        assert lines[0].end_seconds == pytest.approx(2.0)
+        assert lines[0].text == "Hello VTT"
+        assert lines[1].start_seconds == pytest.approx(5.5)
+
+    def test_minutes_seconds_cues_with_settings(self) -> None:
+        vtt = "WEBVTT\n\n01:02.000 --> 01:03.500 position:50% align:center\nCue with settings\n"
+        lines = parse_vtt(vtt)
+        assert len(lines) == 1
+        assert lines[0].start_seconds == pytest.approx(62.0)
+        assert lines[0].end_seconds == pytest.approx(63.5)
+        assert lines[0].text == "Cue with settings"
+
 
 class TestStripMarkup:
     def test_ass_tags(self) -> None:
@@ -350,6 +370,14 @@ class TestAudioWindows:
     def test_clamping_negative_start(self) -> None:
         windows = compute_audio_windows(30.0, window_1_start=-5.0, window_1_end=10.0)
         assert windows == [(0.0, 10.0)]
+
+    def test_window_clamped_for_short_files(self) -> None:
+        """Audit v0.12.1 batch 5 (5.5b): for short media the nominal 150-270 s
+        window sits beyond EOF — it must clamp into the usable range instead
+        of sending ffmpeg past the end of the file."""
+        windows = compute_audio_windows(100.0)
+        assert windows and windows[0][1] <= 98.0  # never beyond duration - 2 s
+        assert windows[0][0] < windows[0][1]  # and it is a real (non-empty) window
 
 
 # ---------------------------------------------------------------------------

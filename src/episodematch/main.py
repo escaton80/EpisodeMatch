@@ -50,38 +50,44 @@ def _print_progress(event: ProgressEvent) -> None:
     print(f"\x1b[2m{event.stage.value:>9}\x1b[0m {prefix}{percent} {event.message}", file=sys.stderr)
 
 
+def _report_payload(report: ScanReport) -> dict:
+    """The machine-readable report document (audit 4.5: action results are
+    merged into this dict by _cmd_match — one JSON document on stdout)."""
+    assignment = report.assignment
+    return {
+        "series": assignment.series.name,
+        "season": assignment.season,
+        "entries": [
+            {
+                "file": entry.file_path.name,
+                "code": entry.code,
+                "title": entry.episode_title,
+                "confidence": round(entry.confidence, 4),
+                "methods": entry.methods,
+                "reasoning": entry.reasoning,
+            }
+            for entry in assignment.entries
+        ],
+        "unassigned": [
+            {
+                "file": item.file_path.name,
+                "reason": item.reason,
+                "best_guess_episode": item.best_guess_episode,
+                "best_guess_confidence": round(item.best_guess_confidence, 4),
+            }
+            for item in assignment.unassigned
+        ],
+        "pillar_reports": [
+            {"file": item.file_name, "pillar": item.pillar, "status": item.status, "detail": item.detail}
+            for item in report.pillar_reports
+        ],
+    }
+
+
 def _print_report(report: ScanReport, *, as_json: bool) -> None:
     assignment = report.assignment
     if as_json:
-        payload = {
-            "series": assignment.series.name,
-            "season": assignment.season,
-            "entries": [
-                {
-                    "file": entry.file_path.name,
-                    "code": entry.code,
-                    "title": entry.episode_title,
-                    "confidence": round(entry.confidence, 4),
-                    "methods": entry.methods,
-                    "reasoning": entry.reasoning,
-                }
-                for entry in assignment.entries
-            ],
-            "unassigned": [
-                {
-                    "file": item.file_path.name,
-                    "reason": item.reason,
-                    "best_guess_episode": item.best_guess_episode,
-                    "best_guess_confidence": round(item.best_guess_confidence, 4),
-                }
-                for item in assignment.unassigned
-            ],
-            "pillar_reports": [
-                {"file": item.file_name, "pillar": item.pillar, "status": item.status, "detail": item.detail}
-                for item in report.pillar_reports
-            ],
-        }
-        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        print(json.dumps(_report_payload(report), indent=2, ensure_ascii=False))
         return
 
     print(f"\n{assignment.series.name} — Season {assignment.season}")
@@ -246,6 +252,7 @@ def _cmd_debug_visual(args: argparse.Namespace) -> int:
             return config.resolved_bin_dir / name
 
     duration: float | None = None
+    mkv_info = None  # Audit v0.12.1 batch 4 (4.4): stays None when ffprobe fails
     try:
         mkv_info = FfprobeReader(_tool("ffprobe")).probe(mkv)
         duration = mkv_info.duration_seconds
@@ -398,18 +405,37 @@ def _cmd_match(args: argparse.Namespace) -> int:
         if database is not None:
             database.close()
 
-    _print_report(report, as_json=args.json)
     exit_code = 0
     if report.assignment.unassigned:
         exit_code = 2
+    rename_result: dict | None = None
+    tag_result: dict | None = None
     if args.rename and report.assignment.entries:
-        exit_code = _apply_renames(config, report, as_json=args.json) or exit_code
-    if args.tag and report.assignment.entries and not args.json:
-        exit_code = _apply_tags(config, report) or exit_code
+        rename_result, rename_exit = _apply_renames(config, report, as_json=args.json)
+        exit_code = rename_exit or exit_code
+    if args.tag and report.assignment.entries:
+        # Audit v0.12.1 batch 4 (4.5): --tag also runs in JSON mode now (its
+        # results become fields of the single JSON document, see below) — it
+        # used to be silently skipped there.
+        tag_result, tag_exit = _apply_tags(config, report, as_json=args.json)
+        exit_code = tag_exit or exit_code
+    if args.json:
+        # Audit v0.12.1 batch 4 (4.5): exactly ONE valid JSON document on
+        # stdout — action results are fields of the main document, not extra
+        # prints after it.
+        payload = _report_payload(report)
+        if rename_result is not None:
+            payload["rename"] = rename_result
+        if tag_result is not None:
+            payload["tag"] = tag_result
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        _print_report(report, as_json=False)
     return exit_code
 
 
-def _apply_renames(config: AppConfig, report: ScanReport, *, as_json: bool) -> int | None:
+def _apply_renames(config: AppConfig, report: ScanReport, *, as_json: bool) -> tuple[dict | None, int | None]:
+    """Apply the rename plan; returns (result dict, exit code | None)."""
     from episodematch.postprocess.renamer import Renamer, build_rename_plan, repoint_entries
 
     template = config.naming.episode_template
@@ -427,18 +453,29 @@ def _apply_renames(config: AppConfig, report: ScanReport, *, as_json: bool) -> i
         applied = renamer.apply(plan)
     except EpisodeMatchError as exc:
         print(f"Rename failed: {exc}", file=sys.stderr)
-        return 1
-    for item in applied:
-        print(f"  renamed: {item.file_name} -> {item.destination}")
+        return None, 1
+    if not as_json:
+        for item in applied:
+            print(f"  renamed: {item.file_name} -> {item.destination}")
     # Audit B4: entries must follow the renames, or a subsequent --tag pass
     # writes mkvpropedit titles against paths that no longer exist.
     repointed = repoint_entries(report.assignment.entries, applied)
-    if repointed:
+    if not as_json and repointed:
         print(f"  updated {repointed} entry path(s) for post-rename steps")
-    return None
+    result = {
+        "renamed": len(applied),
+        "repointed": repointed,
+        "items": [{"file": item.file_name, "renamed_to": item.destination.name} for item in applied],
+    }
+    return result, None
 
 
-def _apply_tags(config: AppConfig, report: ScanReport) -> int | None:
+def _apply_tags(config: AppConfig, report: ScanReport, *, as_json: bool) -> tuple[dict | None, int | None]:
+    """Write MKV titles; returns (result dict, exit code | None).
+
+    Audit v0.12.1 batch 4 (4.6): per-file tagging failures are counted and
+    reflected in the exit code instead of always reporting success.
+    """
     from episodematch.postprocess.mkv_tagger import MkvTagger
 
     resolver = ToolResolver(config.resolved_bin_dir)
@@ -446,14 +483,20 @@ def _apply_tags(config: AppConfig, report: ScanReport) -> int | None:
         propedit = resolver.tool_path("mkvpropedit")
     except EpisodeMatchError:
         print("  mkvpropedit not found - tagging skipped", file=sys.stderr)
-        return None
+        return {"tagged": 0, "skipped": True, "errors": []}, None
     tagger = MkvTagger(propedit)
+    tagged = 0
+    errors: list[dict] = []
     for entry in report.assignment.entries:
         try:
             tagger.apply_entry(entry)
+            tagged += 1
         except EpisodeMatchError as exc:
-            print(f"  tagging failed for {entry.file_path.name}: {exc}", file=sys.stderr)
-    return None
+            if not as_json:
+                print(f"  tagging failed for {entry.file_path.name}: {exc}", file=sys.stderr)
+            errors.append({"file": entry.file_path.name, "error": str(exc)})
+    result = {"tagged": tagged, "skipped": False, "errors": errors}
+    return result, (1 if errors else None)
 
 
 # ---------------------------------------------------------------------------

@@ -699,3 +699,88 @@ class TestDepthPromotion:
         assert view._deep_pillars_requested() is False  # Medium default
         view._pillar_checks["use_audio"].setChecked(True)
         assert view._deep_pillars_requested() is True
+
+
+class TestWorkspaceRenameRepoint:
+    """Audit v0.12.1 batch 4 (4.1): after a successful GUI rename the shared
+    assignment entries must be repointed to the new paths (like the CLI does)
+    and the results table must show the new names — otherwise 'Write MKV
+    titles' targets vanished files."""
+
+    def test_rename_done_repoints_entries_and_table(self, qapp: QApplication, ui_context: AppContext) -> None:
+        from episodematch.postprocess.renamer import RenamePlanItem
+
+        view = WorkspaceView(ui_context)
+        report = make_report()  # entry path: D:/rips/title_t00.mkv
+        ui_context.last_report = report
+        view._fill_results(report)
+        assert view._table.item(0, 0).text() == "title_t00.mkv"
+
+        applied = [
+            RenamePlanItem(
+                source=Path("D:/rips/title_t00.mkv"),
+                destination=Path("D:/rips/Test Show/Season 01/Test Show - S01E01 - Pilot.mkv"),
+            )
+        ]
+        view._on_rename_done(applied)
+
+        entry = ui_context.last_report.assignment.entries[0]
+        assert entry.file_path == applied[0].destination
+        assert view._table.item(0, 0).text() == "Test Show - S01E01 - Pilot.mkv"
+
+    def test_rename_done_without_report_is_harmless(self, qapp: QApplication, ui_context: AppContext) -> None:
+        view = WorkspaceView(ui_context)
+        view._on_rename_done([])  # must not crash when nothing was renamed
+
+
+class TestScanFailureDisablesStaleActions:
+    """Audit v0.12.1 batch 4 (4.3): a failed scan must invalidate the previous
+    report — rename/tag actions must not touch files of an older scan."""
+
+    def test_scan_failure_clears_stale_actions(self, qapp: QApplication, ui_context: AppContext) -> None:
+        view = WorkspaceView(ui_context)
+        ui_context.last_report = make_report()
+        view._fill_results(ui_context.last_report)
+        view._rename_button.setEnabled(True)
+        view._tag_button.setEnabled(True)
+
+        view._on_scan_failed("scan exploded")
+
+        assert ui_context.last_report is None
+        assert ui_context.assignment is None
+        assert not view._rename_button.isEnabled()
+        assert not view._tag_button.isEnabled()
+        assert view._table.rowCount() == 0
+
+    def test_scan_start_clears_stale_actions(self, qapp: QApplication, ui_context: AppContext) -> None:
+        view = WorkspaceView(ui_context)
+        ui_context.last_report = make_report()
+        view._fill_results(ui_context.last_report)
+        view._rename_button.setEnabled(True)
+        view._tag_button.setEnabled(True)
+
+        view._invalidate_stale_results()
+
+        assert ui_context.last_report is None
+        assert not view._rename_button.isEnabled()
+        assert not view._tag_button.isEnabled()
+        assert view._table.rowCount() == 0
+
+
+class TestSettingsSavePreservesHiddenFields:
+    """Audit v0.12.1 batch 4 (4.2): saving settings must not reset matching
+    fields the GUI does not expose (weights, thresholds)."""
+
+    def test_save_preserves_hidden_matching_fields(self, qapp: QApplication, ui_context: AppContext) -> None:
+        # MatchingSettings is frozen: set the hidden fields via model_copy
+        ui_context.config.matching = ui_context.config.matching.model_copy(
+            update={"min_assignment_confidence": 0.82, "credit_weight_title": 0.9}
+        )
+        view = SettingsView(ui_context)
+
+        view._threshold_spin.setValue(75)
+        view._on_save()
+
+        assert ui_context.config.matching.auto_accept_confidence == pytest.approx(0.75)
+        assert ui_context.config.matching.min_assignment_confidence == pytest.approx(0.82)
+        assert ui_context.config.matching.credit_weight_title == pytest.approx(0.9)

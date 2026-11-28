@@ -99,9 +99,10 @@ def find_forbidden_tools(root: Path, *, allowed_top_level: set[str] | None = Non
     """Return tool binaries that must not ship inside a bundle.
 
     Two rules: the six known GPL tool names are forbidden *anywhere*; and
-    (audit F3) when ``allowed_top_level`` is given, any OTHER executable at the
-    bundle's top level is flagged too — a stray EXE in a PyInstaller onedir
-    bundle is almost certainly an accidentally copied third-party tool.
+    (audit F3, extended in audit v0.12.1 batch 5, 5.5d) when
+    ``allowed_top_level`` is given, any OTHER executable is flagged at ANY
+    depth — a stray third-party EXE nested in ``_internal/`` would otherwise
+    ship silently inside the release archive.
     """
     allowed = {name.lower() for name in allowed_top_level} if allowed_top_level is not None else None
     found: list[Path] = []
@@ -110,7 +111,7 @@ def find_forbidden_tools(root: Path, *, allowed_top_level: set[str] | None = Non
             continue
         if p.name.lower() in FORBIDDEN_TOOL_NAMES:
             found.append(p)
-        elif allowed is not None and len(p.relative_to(root).parts) == 1 and p.name.lower() not in allowed:
+        elif allowed is not None and p.name.lower() not in allowed:
             found.append(p)
     return sorted(found)
 

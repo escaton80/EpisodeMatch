@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import time
 from dataclasses import dataclass
@@ -313,9 +314,17 @@ class LlmArbiter:
             episode = item.get("episode")
             confidence = item.get("confidence", 0.0)
             try:
-                confidence_value = max(0.0, min(1.0, float(confidence)))
+                confidence_value = float(confidence)
             except (TypeError, ValueError):
-                confidence_value = 0.0
+                logger.warning("Dropping LLM assignment with non-numeric confidence: %r", item)
+                continue
+            # Audit v0.12.1 batch 2 (2.6): "NaN"/"inf" survived the old
+            # min/max clamping as 1.0 — a fully certain verdict from malformed
+            # output. Non-finite values are rejected outright.
+            if not math.isfinite(confidence_value):
+                logger.warning("Dropping LLM assignment with non-finite confidence: %r", item)
+                continue
+            confidence_value = max(0.0, min(1.0, confidence_value))
             episode_value: int | None
             try:
                 episode_value = int(episode) if episode is not None else None

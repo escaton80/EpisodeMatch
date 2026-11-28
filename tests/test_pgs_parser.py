@@ -142,8 +142,9 @@ class TestPcsParser:
         payload.append(0x00)  # palette id
         payload.append(2)  # object count
         payload += struct.pack(">HB", 5, 1) + bytes([0x40]) + struct.pack(">HH", 100, 200)  # forced object
-        payload += struct.pack(">HB", 6, 2) + bytes([0x80]) + struct.pack(">HHHH", 0, 0, 100, 50)
-        payload += struct.pack(">HH", 300, 400)
+        # audit 5.1: spec order — POSITION (300, 400) BEFORE the crop rectangle
+        payload += struct.pack(">HB", 6, 2) + bytes([0x80]) + struct.pack(">HH", 300, 400)
+        payload += struct.pack(">HHHH", 0, 0, 100, 50)
         pcs = pgs.parse_pcs(bytes(payload))
         assert pcs.video_width == 1920 and pcs.video_height == 1080
         assert pcs.composition_number == 42
@@ -606,3 +607,70 @@ class TestPgsBitmapRender:
         assert rgba[3] == 0 and rgba[7] == 255 and rgba[11] == 128
         image = bitmap.to_pil_image(lut)
         assert image.size == (4, 1) and image.mode == "RGBA"
+
+
+# ---------------------------------------------------------------------------
+# Audit v0.12.1 batch 5 (5.1) — PCS composition object field order
+# ---------------------------------------------------------------------------
+
+
+def _pcs_payload_ffmpeg_order(
+    *,
+    object_id: int = 7,
+    window_id: int = 0,
+    flags: int = 0x80,
+    x: int = 100,
+    y: int = 200,
+    crop: tuple[int, int, int, int] | None = (3, 4, 5, 6),
+) -> bytes:
+    """Hand-built PCS payload in the FFmpeg/BDA order: ID, window, flags,
+    POSITION x/y, then CROP x/y/w/h (audit 5.1)."""
+    out = bytearray()
+    out += struct.pack(">HH", 1920, 1080)  # video size
+    out.append(0x30)  # frame rate code
+    out += struct.pack(">H", 0)  # composition number
+    out.append(0x80)  # composition state: epoch start
+    out.append(0x00)  # palette update flag
+    out.append(0)  # palette id
+    out.append(1)  # object count
+    out += struct.pack(">HB", object_id, window_id)
+    out.append(flags)
+    out += struct.pack(">HH", x, y)  # POSITION FIRST (FFmpeg order)
+    if crop is not None:
+        out += struct.pack(">HHHH", *crop)  # THEN the crop rectangle
+    return bytes(out)
+
+
+class TestPcsCropOrder:
+    """Audit v0.12.1 batch 5 (5.1): the parser and the builder must use the
+    FFmpeg/BDA field order (position before crop). The old implementation read
+    crop BEFORE position, mis-placing every cropped composition object from
+    spec-compliant streams (the builder used the same wrong order, so the
+    roundtrip hid the defect)."""
+
+    def test_ffmpeg_ordered_payload_parses_position_before_crop(self) -> None:
+        payload = _pcs_payload_ffmpeg_order(x=100, y=200, crop=(3, 4, 5, 6))
+        pcs = pgs.parse_pcs(payload)
+        assert len(pcs.objects) == 1
+        obj = pcs.objects[0]
+        assert (obj.x, obj.y) == (100, 200)
+        assert obj.crop == (3, 4, 5, 6)
+
+    def test_uncropped_object_unchanged(self) -> None:
+        payload = _pcs_payload_ffmpeg_order(flags=0x40, x=42, y=24, crop=None)
+        obj = pgs.parse_pcs(payload).objects[0]
+        assert (obj.x, obj.y) == (42, 24)
+        assert obj.crop is None
+
+    def test_writer_emits_ffmpeg_field_order(self) -> None:
+        payload = pgs.build_pcs_payload(
+            objects=[pgs.CompositionObject(object_id=7, window_id=0, forced=False, x=100, y=200, crop=(3, 4, 5, 6))]
+        )
+        # raw byte order at the first composition object (offset 15 = header +
+        # object_id/window/flags): position fields BEFORE crop fields
+        assert payload[15:19] == struct.pack(">HH", 100, 200)
+        assert payload[19:27] == struct.pack(">HHHH", 3, 4, 5, 6)
+        # and the writer/parser pair round-trips correctly
+        obj = pgs.parse_pcs(payload).objects[0]
+        assert (obj.x, obj.y) == (100, 200)
+        assert obj.crop == (3, 4, 5, 6)

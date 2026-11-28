@@ -422,3 +422,33 @@ class TestReferenceSyncCheck:
         ref = self._ref([(70.0, 72.0), (160.0, 163.0)])
         score = score_episode(own, episode, reference_transcript=ref)
         assert score.sync_offset_seconds is not None and score.sync_offset_seconds > 20.0
+
+
+class TestDialogCoverageSpecificity:
+    """Audit v0.12.1 batch 2 (2.2): one short extracted phrase must not confirm
+    several long reference lines (token_set_ratio gives a subset 100%), and the
+    0.93 floor must not fire on a single generic collision."""
+
+    def test_short_common_phrase_does_not_confirm_three_long_refs(self) -> None:
+        reference = [
+            "the case is closed because the evidence was overwhelming",
+            "the case is closed and everybody went home quietly",
+            "the case is closed so the detectives left the scene",
+        ]
+        extracted = ["the case is closed"]
+        alignment = align_dialogs(extracted, reference)
+        assert alignment.coverage < 0.85, "one phrase must not confirm three long lines"
+        assert alignment.score < 0.55
+
+    def test_full_length_real_lines_still_confirm(self) -> None:
+        reference = [
+            "the case is closed because the evidence was overwhelming",
+            "the case is closed and everybody went home quietly",
+        ]
+        extracted = [
+            "the case is closed because the evidence was overwhelming",
+            "the case is closed and everybody went home quietly",
+        ]
+        alignment = align_dialogs(extracted, reference)
+        assert alignment.coverage == pytest.approx(1.0)
+        assert alignment.score == pytest.approx(1.0)

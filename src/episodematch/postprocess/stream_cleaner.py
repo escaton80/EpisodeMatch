@@ -19,6 +19,7 @@ import logging
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+from uuid import uuid4
 
 from episodematch.core.exceptions import StreamCleanError
 from episodematch.core.models import MkvFile, StreamInfo, SubtitleFormat, StreamType
@@ -148,6 +149,13 @@ def build_cleanup_plan(
 class StreamCleaner:
     """Applies cleanup plans via a safe mkvmerge remux."""
 
+    #: Number of rotated backup generations (.bak.1 .. .bak.N) kept next to
+    #: the .bak. Audit 3.1: older backups are NEVER deleted — when all
+    #: generations are occupied, further cleanups refuse instead of losing
+    #: history (the old `.bak.old` rotation destroyed the original
+    #: pre-cleanup state on the third swap).
+    _MAX_BACKUP_GENERATIONS = 5
+
     def __init__(self, mkvmerge_path: Path) -> None:
         self._mkvmerge = Path(mkvmerge_path)
 
@@ -155,18 +163,38 @@ class StreamCleaner:
         """Remux the file without the removed tracks; returns the new file path."""
         if plan.is_noop:
             return plan.file_path
-        destination = plan.destination or plan.file_path.with_name(f"{plan.file_path.stem}.clean.mkv")
-        command = [str(self._mkvmerge), "--quiet", "-o", str(destination)]
+        caller_destination = plan.destination
+        if caller_destination is not None:
+            if caller_destination.exists():
+                raise StreamCleanError(f"Cleanup target already exists: {caller_destination}")
+            temp_target = caller_destination
+        else:
+            # Audit v0.12.1 batch 3 (3.2): exclusively reserved temp target —
+            # a pre-existing <stem>.clean.mkv (user file or a leftover from an
+            # earlier failed run) is never used as the mkvmerge output nor
+            # deleted afterwards.
+            temp_target = plan.file_path.with_name(
+                f"{plan.file_path.stem}.clean-{uuid4().hex[:8]}.tmp.mkv"
+            )
+        command = [str(self._mkvmerge), "--quiet", "-o", str(temp_target)]
         audio_keep = ",".join(str(index) for index in plan.keep_audio_indices)
         subtitle_keep = ",".join(str(index) for index in plan.keep_subtitle_indices)
         if audio_keep:
             command += ["--audio-tracks", audio_keep]
+        elif plan.remove_audio:
+            command += ["--no-audio"]
         if subtitle_keep:
             command += ["--subtitle-tracks", subtitle_keep]
+        elif plan.remove_subtitles:
+            # Audit v0.12.1 batch 3 (3.3): the keep-list is empty but the plan
+            # marks subtitle tracks for removal — omitting the flag would
+            # silently keep mkvmerge's default selection instead of the plan
+            # shown to the user.
+            command += ["--no-subtitles"]
         command.append(str(plan.file_path))
         if dry_run:
             logger.info("Dry run cleanup: %s", " ".join(command))
-            return destination
+            return caller_destination or plan.file_path.with_name(f"{plan.file_path.stem}.clean.mkv")
         try:
             completed = subprocess.run(
                 command,
@@ -179,24 +207,35 @@ class StreamCleaner:
         except OSError as exc:
             raise StreamCleanError(f"Cannot execute mkvmerge: {exc}") from exc
         if completed.returncode not in (0, 1):  # 1 = warnings, still produced output
+            if caller_destination is None:
+                temp_target.unlink(missing_ok=True)  # cleaner-owned: clean up
             raise StreamCleanError(
                 f"mkvmerge remux failed (exit {completed.returncode}): {(completed.stderr or '')[:300]}"
             )
-        if not destination.is_file():
-            raise StreamCleanError(f"mkvmerge produced no output at {destination}")
-        self._verify_duration(plan.file_path, destination)
-        self._swap(plan.file_path, destination)
+        if not temp_target.is_file():
+            raise StreamCleanError(f"mkvmerge produced no output at {temp_target}")
+        try:
+            self._verify_duration(plan.file_path, temp_target)
+        except StreamCleanError:
+            if caller_destination is None:
+                temp_target.unlink(missing_ok=True)  # cleaner-owned: clean up
+            raise
+        self._swap(plan.file_path, temp_target)
         return plan.file_path
 
     def _verify_duration(self, source: Path, destination: Path, *, tolerance: float = 1.0) -> None:
-        """Compare durations via mkvmerge -J; refuse to swap on mismatch."""
+        """Compare durations via mkvmerge -J; refuse to swap on mismatch.
+
+        Audit 3.2: this method never deletes anything — the caller decides
+        whether the target is cleaner-owned (temp path, removed on failure) or
+        caller-owned (explicit destination, never touched).
+        """
         source_duration = self._duration_of(source)
         destination_duration = self._duration_of(destination)
         if source_duration is None or destination_duration is None:
             logger.warning("Duration verification skipped (mkvmerge -J unavailable)")
             return
         if abs(source_duration - destination_duration) > tolerance:
-            destination.unlink(missing_ok=True)
             raise StreamCleanError(
                 f"Remux verification failed: duration changed from {source_duration:.2f}s "
                 f"to {destination_duration:.2f}s (>{tolerance:.1f}s tolerance)"
@@ -230,17 +269,32 @@ class StreamCleaner:
 
     @staticmethod
     def _swap(original: Path, remuxed: Path) -> None:
-        """Replace the original with the remuxed file, keeping a .bak.
+        """Replace the original with the remuxed file, keeping backups.
 
-        Audit B2: an existing ``.bak`` is rotated to ``.bak.old`` instead of
-        being destroyed, so the pre-cleanup state of the previous swap is never
-        lost (e.g. when the user re-runs cleanup after a first pass).
+        Audit v0.12.1 batch 3 (3.1): backups rotate through numbered
+        generations (``.bak.1`` = state before the previous swap, higher
+        numbers = older) and are NEVER deleted — the previous `.bak.old`
+        rotation destroyed the original pre-cleanup state on the third swap.
+        When all generations are occupied, further swaps refuse with a clear
+        error instead of silently losing history.
         """
         backup = original.with_name(original.name + ".bak")
-        old_backup = original.with_name(original.name + ".bak.old")
         if backup.exists():
-            old_backup.unlink(missing_ok=True)
-            backup.rename(old_backup)
+            highest = 0
+            for generation in range(1, StreamCleaner._MAX_BACKUP_GENERATIONS + 1):
+                if original.with_name(f"{original.name}.bak.{generation}").exists():
+                    highest = generation
+            if highest >= StreamCleaner._MAX_BACKUP_GENERATIONS:
+                raise StreamCleanError(
+                    f"All backup generations are occupied ({original.name}.bak .. "
+                    f".bak.{StreamCleaner._MAX_BACKUP_GENERATIONS}) — remove old "
+                    "backups before cleaning this file again."
+                )
+            # shift the generation chain up (highest first, so each target is free)
+            for generation in range(highest, 0, -1):
+                source_gen = original.with_name(f"{original.name}.bak.{generation}")
+                source_gen.rename(original.with_name(f"{original.name}.bak.{generation + 1}"))
+            backup.rename(original.with_name(f"{original.name}.bak.1"))
         original.rename(backup)
         try:
             remuxed.rename(original)

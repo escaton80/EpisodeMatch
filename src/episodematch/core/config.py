@@ -343,7 +343,9 @@ class ConfigStore:
         # Anchor the default config to the resolved data dir so that a UI started
         # from an unexpected CWD (double-clicked shim) still reads/writes the
         # project's data folder — same resolution rules as bin/data themselves.
-        return AppConfig().resolved_data_dir / "config.json"
+        # Audit v0.12.1 batch 5 (5.5a): honor EPISODEMATCH_DATA_DIR — the store
+        # and the app must agree on the data dir (env overrides applied here).
+        return apply_env_overrides(AppConfig()).resolved_data_dir / "config.json"
 
     def load(self) -> AppConfig:
         """Load config from disk + env overrides. Missing file -> defaults."""

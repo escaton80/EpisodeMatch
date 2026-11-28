@@ -264,6 +264,26 @@ def align_dialogs(
     )
     best_per_ref = np.asarray(matrix).max(axis=0)
     covered_mask = best_per_ref >= strong_cutoff
+    # Audit v0.12.1 batch 2 (2.2): a short extracted phrase must not confirm a
+    # long reference line merely because its tokens are a SUBSET of it
+    # (token_set_ratio returns 100 for subsets — one generic phrase could
+    # confirm several long lines and trip the 0.93 confidence floor). The
+    # best-matching query must also cover most of the reference line's tokens,
+    # or match it equally exactly at full length.
+    best_query_per_ref = np.asarray(matrix).argmax(axis=0)
+    query_token_sets = [set(normalize_dialog_text(query).split()) for query in extracted_lines]
+    for ref_index in range(len(unique_refs)):
+        if not covered_mask[ref_index]:
+            continue
+        best_query_index = int(best_query_per_ref[ref_index])
+        ref_tokens = set(normalize_dialog_text(unique_refs[ref_index]).split())
+        token_coverage = len(query_token_sets[best_query_index] & ref_tokens) / max(1, len(ref_tokens))
+        if token_coverage >= 0.6:
+            continue
+        full_line_similarity = fuzz.ratio(extracted_lines[best_query_index], unique_refs[ref_index])
+        if full_line_similarity >= strong_cutoff:
+            continue
+        covered_mask[ref_index] = False
     confirmed = int(covered_mask.sum())
     if line_weights is None:
         coverage = confirmed / denominator

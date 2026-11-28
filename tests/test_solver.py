@@ -164,14 +164,18 @@ class TestSolveAssignment:
         assert "no episodes" in solved.unassigned[0].reason.lower()
 
     def test_nan_scores_do_not_break_solver(self) -> None:
-        candidates = [candidate("a.mkv", {1: 1.0}), candidate("b.mkv", {1: 0.9})]
-        # Inject NaN into the matrix through episode_scores is not possible via the
-        # model, so corrupt the built matrix instead.
-        matrix = build_score_matrix(candidates, [1])
-        matrix[0, 0] = float("nan")
-        solved = solve_assignment(candidates, [1], season=1, min_confidence=0.5)
-        # Solver rebuilds the matrix internally; just ensure no crash and a result.
-        assert len(solved.entries) + len(solved.unassigned) == 2
+        """Audit v0.12.1 batch 5 (5.6): the OLD test mutated the matrix returned
+        by build_score_matrix — but solve_assignment rebuilds the matrix
+        internally, so the NaN was never actually seen. Inject the NaN through
+        the REAL path (episode_scores) and assert the nan_to_num handling."""
+        candidate_a = MatchCandidate(file_path="D:/rips/a.mkv", episode_scores={1: float("nan")})
+        candidate_b = candidate("b.mkv", {1: 0.9})
+        matrix = build_score_matrix([candidate_a, candidate_b], [1])
+        assert np.isnan(matrix[0, 0]), "the NaN must survive into the raw matrix"
+        solved = solve_assignment([candidate_a, candidate_b], [1], season=1, min_confidence=0.5)
+        # nan_to_num turns NaN into 0.0 — inadmissible at 0.5, b wins cleanly
+        assert [entry.file_path.name for entry in solved.entries] == ["b.mkv"]
+        assert len(solved.unassigned) == 1
 
 
 class TestBuildScoreMatrix:
@@ -323,3 +327,58 @@ class TestActivePillarThresholdScaling:
         candidate = MatchCandidate(file_path=Path("D:/rips/title_t00.mkv"), episode_scores={1: 0.35})
         solved = solve_assignment([candidate], [1], {1: "E1"}, season=1, min_confidence=0.55)
         assert solved.entries == []  # 0.35 < 0.55: legacy behaviour preserved
+
+
+class TestSolverRangeCoupling:
+    """Audit v0.12.1 batch 2 (2.1): a multi-episode range span must be bound to
+    WINNING its start episode — the follow-up must not be pre-blocked for other
+    files, and the span must not leak onto a different episode."""
+
+    def _range_candidate(self, name: str, start: int, end: int, score: float) -> MatchCandidate:
+        candidate_obj = MatchCandidate(file_path=f"D:/rips/{name}", episode_end=end)
+        candidate_obj.add_evidence(
+            Evidence(pillar=Pillar.DISC_DB, kind="fingerprint", score=score, summary="range entry", episode_hint=start)
+        )
+        return candidate_obj
+
+    def test_lost_range_start_does_not_block_followup(self) -> None:
+        """A range file losing E01 to a better file frees E02 for a third file."""
+        range_file = self._range_candidate("range.mkv", 1, 2, 0.65)
+        b = candidate("b.mkv", {1: 0.95})
+        c = candidate("c.mkv", {2: 0.95})
+        solved = solve_assignment([range_file, b, c], [1, 2], season=1, min_confidence=0.55)
+        assigned = {entry.file_path.name: entry.episode for entry in solved.entries}
+        assert assigned == {"b.mkv": 1, "c.mkv": 2}
+        assert all(entry.episode_end is None for entry in solved.entries)
+
+    def test_won_range_covers_followup(self) -> None:
+        """The range file winning E01 keeps the span and blocks E02 from
+        another file (that episode IS on this disc entry)."""
+        range_file = self._range_candidate("range.mkv", 1, 2, 0.90)
+        b = candidate("b.mkv", {1: 0.50})
+        c = candidate("c.mkv", {2: 0.90})
+        solved = solve_assignment([range_file, b, c], [1, 2], season=1, min_confidence=0.55)
+        entries = {entry.file_path.name: entry for entry in solved.entries}
+        assert list(entries) == ["range.mkv"]
+        assert entries["range.mkv"].episode == 1 and entries["range.mkv"].episode_end == 2
+        unassigned = {u.file_path.name: u.reason for u in solved.unassigned}
+        assert "c.mkv" in unassigned
+        assert "covered" in unassigned["c.mkv"].lower()
+        assert unassigned["c.mkv"] and "E02" in unassigned["c.mkv"]
+
+    def test_range_end_not_attached_to_other_episode(self) -> None:
+        """A range file winning a DIFFERENT episode (E03) must not carry the
+        E01-E02 span — episode_end only rides the start it was published for."""
+        range_file = MatchCandidate(file_path="D:/rips/range.mkv", episode_end=2)
+        range_file.add_evidence(
+            Evidence(pillar=Pillar.DISC_DB, kind="fingerprint", score=0.30, summary="weak range", episode_hint=1)
+        )
+        range_file.add_evidence(
+            Evidence(pillar=Pillar.VISUAL, kind="title", score=0.80, summary="E03 title card", episode_hint=3)
+        )
+        b = candidate("b.mkv", {1: 0.95})
+        solved = solve_assignment([range_file, b], [1, 2, 3], season=1, min_confidence=0.55)
+        entries = {entry.file_path.name: entry for entry in solved.entries}
+        assert entries["b.mkv"].episode == 1
+        assert entries["range.mkv"].episode == 3
+        assert entries["range.mkv"].episode_end is None

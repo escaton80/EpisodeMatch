@@ -189,7 +189,10 @@ class FetchToolsWorker(QThread):
 class RenameWorker(QThread):
     """Applies a rename plan (with undo journal) off the UI thread."""
 
-    finished_ok = Signal(int)  # number of files renamed
+    # Audit v0.12.1 batch 4 (4.1): emits the applied RenamePlanItem list — the
+    # view repoints the shared assignment entries to the new paths (like the
+    # CLI does), otherwise "Write MKV titles" targets vanished files.
+    finished_ok = Signal(list)
     failed = Signal(str)
 
     def __init__(self, config: AppConfig, assignment: SeasonAssignment, parent: QThread | None = None) -> None:
@@ -219,7 +222,7 @@ class RenameWorker(QThread):
             logger.exception("Rename crashed")
             self.failed.emit(f"Unexpected error: {exc}")
             return
-        self.finished_ok.emit(len(applied))
+        self.finished_ok.emit(applied)
 
 
 class TagWorker(QThread):

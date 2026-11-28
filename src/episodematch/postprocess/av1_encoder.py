@@ -49,6 +49,10 @@ class EncoderJob(BaseModel):
     error: str | None = None
     started_at: float | None = None
     finished_at: float | None = None
+    # Audit v0.12.1 batch 3 (3.4): the overwrite intent is persisted with the
+    # job — a resumed job must not silently overwrite a destination that
+    # appeared after queueing unless the user explicitly queued it as overwrite.
+    overwrite: bool = False
 
 
 ProgressCallback = Callable[[EncoderJob, float], None]
@@ -108,26 +112,35 @@ class Av1EncoderQueue:
                     status=JobStatus(item.get("status", JobStatus.PENDING.value)),
                     progress=float(item.get("progress", 0.0)),
                     error=item.get("error"),
+                    overwrite=bool(item.get("overwrite", False)),
                 )
                 for item in payload.get("jobs", [])
             ]
         except (OSError, json.JSONDecodeError, KeyError, TypeError) as exc:
             logger.warning("Could not load encoder queue state: %s", exc)
             self._jobs = []
+        # Audit v0.12.1 batch 3 (3.5): a persisted RUNNING job is a leftover
+        # from a previous process — requeue it instead of leaving it stuck
+        # forever (run() only executes PENDING jobs).
+        for job in self._jobs:
+            if job.status == JobStatus.RUNNING:
+                job.status = JobStatus.PENDING
+                logger.warning("Requeued interrupted encoding job after restart: %s", job.source.name)
 
     def _save_state(self) -> None:
         self._state_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "jobs": [
-                {
-                    "source": str(job.source),
-                    "destination": str(job.destination),
-                    "preset": job.preset,
-                    "crf": job.crf,
-                    "status": job.status.value,
-                    "progress": job.progress,
-                    "error": job.error,
-                }
+                    {
+                        "source": str(job.source),
+                        "destination": str(job.destination),
+                        "preset": job.preset,
+                        "crf": job.crf,
+                        "status": job.status.value,
+                        "progress": job.progress,
+                        "error": job.error,
+                        "overwrite": job.overwrite,
+                    }
                 for job in self._jobs
             ]
         }
@@ -161,7 +174,7 @@ class Av1EncoderQueue:
         for job in self._jobs:
             if job.source == source and job.destination == destination:
                 return job
-        job = EncoderJob(source=source, destination=destination, preset=preset, crf=crf)
+        job = EncoderJob(source=source, destination=destination, preset=preset, crf=crf, overwrite=overwrite)
         self._jobs.append(job)
         self._save_state()
         return job
@@ -196,6 +209,14 @@ class Av1EncoderQueue:
         return list(self._jobs)
 
     def _run_job(self, job: EncoderJob) -> None:
+        # Audit v0.12.1 batch 3 (3.4): the destination may have appeared AFTER
+        # queueing (external process, later-created file, app pause) — the
+        # final replace() would silently destroy it. Fail the job instead.
+        if job.destination.exists() and not job.overwrite:
+            job.status = JobStatus.FAILED
+            job.error = f"Destination already exists (created after queueing?): {job.destination}"
+            self._save_state()
+            return
         job.status = JobStatus.RUNNING
         job.progress = 0.0
         job.error = None
@@ -285,6 +306,12 @@ class Av1EncoderQueue:
             temp_target.unlink(missing_ok=True)
         elif self._cancel_event.is_set():
             job.status = JobStatus.CANCELLED
+            temp_target.unlink(missing_ok=True)
+        elif destination.exists() and not job.overwrite:
+            # Audit v0.12.1 batch 3 (3.4): second no-clobber check right before
+            # the commit — the destination may have appeared while encoding.
+            job.status = JobStatus.FAILED
+            job.error = f"Destination appeared while encoding (no overwrite): {destination}"
             temp_target.unlink(missing_ok=True)
         else:
             temp_target.replace(destination)

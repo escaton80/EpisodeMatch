@@ -18,7 +18,10 @@ import pytest
 from episodematch.core.config import AppConfig
 from episodematch.core.models import (
     EpisodeInfo,
+    Evidence,
     MkvFile,
+    MatchCandidate,
+    Pillar,
     SeasonGuide,
     SeriesInfo,
     StreamInfo,
@@ -232,11 +235,15 @@ class TestPipelineFastPath:
 
 
 class TestPipelineDeepPath:
-    def test_subtitle_pillar_scores_reference_dialog(
+    def test_subtitle_pillar_runs_plot_only_without_reference(
         self,
         config: AppConfig,
         rip_folder: Path,
     ) -> None:
+        """Audit v0.12.1 batch 5 (5.6): the old test claimed to score reference
+        dialog but injected NO reference client — dialog_score stayed 0 and the
+        assertions were blind. Renamed to what it actually tests: the plot-only
+        fallback when no reference is available."""
         # No TheDiscDb match possible: files have unknown MPLS names.
         mkv1 = make_mkv("title_t00.mkv", mpls="09999.mpls", duration=2500.0, size=1)
         guide = make_guide()
@@ -257,12 +264,121 @@ class TestPipelineDeepPath:
         report = pipeline.scan_folder(rip_folder, series="Test Show", season=1, options=ScanOptions(depth="fast", use_disc_db=False))
         subtitle_reports = [r for r in report.pillar_reports if r.pillar == "subtitle"]
         assert subtitle_reports and subtitle_reports[0].status == "ok"
-        # Episode 2 plot mentions "Jesse"/"bag" - but the dialog exactly matches neither;
-        # the key assertion is that the pillar ran and produced scored evidence.
         candidate = report.candidates[0]
         subtitle_evidence = [e for e in candidate.evidence if e.pillar.value == "subtitle"]
         assert subtitle_evidence
-        assert report.assignment.assigned_count >= 0  # score may be below threshold; pillar ran
+        # plot-only fallback: the dialog part contributes NOTHING (no reference)
+        assert subtitle_evidence[0].score <= 0.35, "plot-only scores are capped at the plot weight"
+
+    def test_subtitle_pillar_scores_reference_dialog(
+        self,
+        config: AppConfig,
+        rip_folder: Path,
+    ) -> None:
+        """The REAL reference path: an injected reference client returns the
+        episode's dialog line-for-line -> high coverage, the 0.93 floor fires,
+        and the evidence carries the episode hint."""
+        mkv1 = make_mkv("title_t00.mkv", mpls="09999.mpls", duration=2500.0, size=1)
+        guide = make_guide()
+        dialog_lines = ["where is the money jesse", "we need to talk about the lab"]
+
+        class FakeOSDT:
+            SOURCE_NAME = "OpenSubtitles"
+
+            def __init__(self, references: dict) -> None:
+                self._references = references
+
+            def reference_transcript(self, *, tmdb_id=None, imdb_id=None, season, episode, languages):  # noqa: ANN001, ANN003
+                return self._references.get((season, episode))
+
+        transcripts = {
+            "title_t00.mkv": Transcript(
+                source="srt",
+                language="ger",
+                lines=[SubtitleLine(start_seconds=100.0 + i, end_seconds=101.0 + i, text=line.title()) for i, line in enumerate(dialog_lines)],
+            )
+        }
+        references = {
+            (1, 1): Transcript(
+                source="opensubtitles",
+                language="ger",
+                lines=[SubtitleLine(start_seconds=100.0 + i, end_seconds=101.0 + i, text=line) for i, line in enumerate(dialog_lines)],
+            )
+        }
+        pipeline = build_pipeline(
+            config,
+            ffprobe=FakeFfprobe({"title_t00.mkv": mkv1}),
+            disc_db_client=None,
+            tmdb=FakeTmdb(guide),
+            opensubtitles=FakeOSDT(references),
+            subtitle_extractor=FakeSubtitleExtractor(transcripts),
+        )
+        report = pipeline.scan_folder(rip_folder, series="Test Show", season=1, options=ScanOptions(depth="fast", use_disc_db=False))
+        subtitle_reports = [r for r in report.pillar_reports if r.pillar == "subtitle"]
+        assert subtitle_reports and subtitle_reports[0].status == "ok"
+        candidate = report.candidates[0]
+        subtitle_evidence = [e for e in candidate.evidence if e.pillar.value == "subtitle"]
+        assert subtitle_evidence, "reference-backed dialog scoring must produce evidence"
+        assert subtitle_evidence[0].score >= 0.9, "line-for-line reference coverage must reach the floor"
+        assert subtitle_evidence[0].episode_hint == 1
+
+
+class TestSeasonGuideImdbRetired:
+    """User request: IMDb is no longer used — the guide must come from TMDB
+    only, without the per-scan IMDb episodes scrape (which nearly always died
+    in IMDb's HTTP-202 bot protection and logged the noise)."""
+
+    def test_season_guide_does_not_touch_imdb(self, config: AppConfig, rip_folder: Path) -> None:
+        calls: list[str] = []
+
+        class FakeImdb:
+            def fetch_series_id_for_guide(self, guide):  # noqa: ANN001, ANN202
+                calls.append("fetch")
+                return "tt1234567"
+
+            def enrich_season_guide(self, guide, imdb_id):  # noqa: ANN001, ANN002, ANN202
+                calls.append("enrich")
+                return guide
+
+        class FakeOSDT:
+            SOURCE_NAME = "OpenSubtitles"
+
+            def __init__(self, references: dict) -> None:
+                self._references = references
+
+            def reference_transcript(self, *, tmdb_id=None, imdb_id=None, season, episode, languages):  # noqa: ANN001, ANN003
+                return self._references.get((season, episode))
+
+        mkv1 = make_mkv("title_t00.mkv", mpls="09999.mpls", duration=2500.0, size=1)
+        guide = make_guide()
+        # a subtitle reference + matching transcript so the assignment still
+        # resolves without the retired IMDb enrichment
+        transcripts = {
+            "title_t00.mkv": Transcript(
+                source="srt",
+                language="ger",
+                lines=[SubtitleLine(start_seconds=100.0, end_seconds=101.0, text="Where Is The Money Jesse")],
+            )
+        }
+        references = {
+            (1, 1): Transcript(
+                source="opensubtitles",
+                language="ger",
+                lines=[SubtitleLine(start_seconds=100.0, end_seconds=101.0, text="where is the money jesse")],
+            )
+        }
+        pipeline = build_pipeline(
+            config,
+            ffprobe=FakeFfprobe({"title_t00.mkv": mkv1}),
+            disc_db_client=None,
+            tmdb=FakeTmdb(guide),
+            opensubtitles=FakeOSDT(references),
+            subtitle_extractor=FakeSubtitleExtractor(transcripts),
+            imdb=FakeImdb(),
+        )
+        report = pipeline.scan_folder(rip_folder, series="Test Show", season=1, options=ScanOptions(depth="fast", use_disc_db=False))
+        assert calls == [], "the IMDb scraper must no longer be called during scans"
+        assert report.assignment.entries, "the guide must still resolve assignments"
 
     def test_full_deep_scan_with_all_fakes(
         self,
@@ -957,3 +1073,69 @@ class TestVisualOnlyDvdScan:
         entry = report.assignment.entries[0]
         assert entry.episode == 13
         assert entry.confidence == pytest.approx(0.35)
+
+
+class TestAllConclusiveGuard:
+    """Audit v0.12.1 batch 2 (2.3): the fast-path skip must only fire when the
+    DiscDB hints form a complete, unique, guide-valid assignment."""
+
+    def _disc_candidate(self, mkv_path: str, episode: int, score: float = 0.98) -> tuple[MkvFile, MatchCandidate]:
+        mkv = MkvFile(path=Path(f"D:/rips/{mkv_path}"), size_bytes=1, duration_seconds=2400.0)
+        cand = MatchCandidate(file_path=mkv.path)
+        cand.add_evidence(
+            Evidence(
+                pillar=Pillar.DISC_DB, kind="fingerprint", score=score, summary="disc match", episode_hint=episode
+            )
+        )
+        return mkv, cand
+
+    def _guide(self) -> SeasonGuide:
+        return SeasonGuide(
+            series=SeriesInfo(name="Test Show", tmdb_id=42, imdb_id="tt1", first_air_year=2020),
+            season=1,
+            episodes=[
+                EpisodeInfo(season=1, episode=1, title="One", plot="p1"),
+                EpisodeInfo(season=1, episode=2, title="Two", plot="p2"),
+            ],
+        )
+
+    def test_duplicate_high_hints_do_not_skip_subtitles(self, config: AppConfig) -> None:
+        """Two files each hinting E01 at 0.98 cannot both be E01 — subtitles
+        must run."""
+        pipeline = build_pipeline(config)
+        probed = [self._disc_candidate("a.mkv", 1), self._disc_candidate("b.mkv", 1)]
+        assert pipeline._all_conclusive(probed, self._guide(), ScanOptions(depth="medium")) is False
+
+    def test_distinct_in_guide_hints_conclude(self, config: AppConfig) -> None:
+        pipeline = build_pipeline(config)
+        probed = [self._disc_candidate("a.mkv", 1), self._disc_candidate("b.mkv", 2)]
+        assert pipeline._all_conclusive(probed, self._guide(), ScanOptions(depth="medium")) is True
+
+    def test_hint_outside_guide_does_not_conclude(self, config: AppConfig) -> None:
+        pipeline = build_pipeline(config)
+        probed = [self._disc_candidate("a.mkv", 1), self._disc_candidate("b.mkv", 5)]
+        assert pipeline._all_conclusive(probed, self._guide(), ScanOptions(depth="medium")) is False
+
+    def test_low_score_does_not_conclude(self, config: AppConfig) -> None:
+        pipeline = build_pipeline(config)
+        probed = [self._disc_candidate("a.mkv", 1, score=0.40), self._disc_candidate("b.mkv", 2)]
+        assert pipeline._all_conclusive(probed, self._guide(), ScanOptions(depth="medium")) is False
+
+
+class TestBestTranscriptEmptyPreferred:
+    """Audit v0.12.1 batch 2 (2.4): an empty preferred-language transcript must
+    not hide a populated fallback track."""
+
+    def test_empty_preferred_transcript_is_skipped(self) -> None:
+        ger_empty = Transcript(source="srt", language="ger", lines=[])
+        eng = Transcript(
+            source="srt",
+            language="eng",
+            lines=[SubtitleLine(start_seconds=1.0, end_seconds=2.0, text="hello there everyone")],
+        )
+        picked = Pipeline._best_transcript([ger_empty, eng], ["ger", "eng"])
+        assert picked is eng
+
+    def test_all_empty_returns_none(self) -> None:
+        ger_empty = Transcript(source="srt", language="ger", lines=[])
+        assert Pipeline._best_transcript([ger_empty], ["ger"]) is None

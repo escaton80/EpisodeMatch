@@ -127,17 +127,43 @@ def parse_ass(data: str) -> list[SubtitleLine]:
     return lines
 
 
+_VTT_MMSS_TIME = re.compile(r"^\d{1,2}:\d{2}[,.]\d{1,3}$")
+_VTT_HHMMSS_TIME = re.compile(r"^\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}$")
+
+
+def _expand_vtt_time(timestamp: str) -> str:
+    """Normalize a VTT timestamp to the SRT form ``HH:MM:SS.mmm``.
+
+    Valid WebVTT allows ``MM:SS.mmm`` (minutes only) — audit v0.12.1 batch 5
+    (5.2): the old parse_vtt delegated those cues to the SRT regex, which
+    requires hours, silently dropping every such cue.
+    """
+    timestamp = timestamp.strip().replace(",", ".")
+    if _VTT_HHMMSS_TIME.match(timestamp):
+        return timestamp
+    if _VTT_MMSS_TIME.match(timestamp):
+        minutes, seconds = timestamp.split(":")
+        return f"00:{int(minutes):02d}:{seconds}"
+    return timestamp
+
+
 def parse_vtt(data: str) -> list[SubtitleLine]:
-    """Parse WebVTT (same timestamp style as SRT plus cue settings/headers)."""
-    cleaned: list[str] = []
+    """Parse WebVTT — both timestamp forms (``MM:SS.mmm`` and ``HH:MM:SS.mmm``).
+
+    Cue settings trailing the end timestamp are stripped; NOTE/STYLE/REGION
+    blocks and the WEBVTT header are ignored.
+    """
+    lines: list[str] = []
     for raw_line in data.replace("\r\n", "\n").split("\n"):
         if raw_line.strip().upper().startswith(("WEBVTT", "NOTE", "STYLE", "REGION")):
             continue
-        # VTT cue settings trail the timestamp line; strip them.
         if "-->" in raw_line:
-            raw_line = raw_line.split("-->")[0] + "-->" + raw_line.split("-->")[1].split()[0] if len(raw_line.split("-->")) > 1 else raw_line
-        cleaned.append(raw_line)
-    return parse_srt("\n".join(cleaned))
+            start, _, rest = raw_line.partition("-->")
+            end, _, _settings = rest.strip().partition(" ")
+            lines.append(f"{_expand_vtt_time(start.strip())} --> {_expand_vtt_time(end.strip())}")
+        else:
+            lines.append(raw_line)
+    return parse_srt("\n".join(lines))
 
 
 def parse_subtitle_text(fmt: SubtitleFormat | str, data: str) -> list[SubtitleLine]:

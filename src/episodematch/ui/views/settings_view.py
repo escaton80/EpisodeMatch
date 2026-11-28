@@ -388,10 +388,11 @@ class SettingsView(QWidget):
             config.preferred_languages = languages or ["ger", "eng"]
             config.av1_preset = self._preset_spin.value()
             config.av1_crf = self._crf_spin.value()
-            from episodematch.core.config import MatchingSettings
-
-            config.matching = MatchingSettings(
-                auto_accept_confidence=self._threshold_spin.value() / 100.0,
+            # Audit v0.12.1 batch 4 (4.2): update ONLY the field the GUI shows —
+            # replacing the whole MatchingSettings object reset every hidden
+            # field (pillar weights, thresholds) to defaults on every save.
+            config.matching = config.matching.model_copy(
+                update={"auto_accept_confidence": self._threshold_spin.value() / 100.0}
             )
             self._context.config_store.save(config)
         except EpisodeMatchError as exc:

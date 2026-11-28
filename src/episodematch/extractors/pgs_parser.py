@@ -496,6 +496,17 @@ def parse_pcs(payload: bytes) -> Pcs:
         cropped = bool(flags & 0x80)
         forced = bool(flags & 0x40)
         offset += 4
+        if len(payload) - offset < 4:
+            raise PgsParseError(
+                f"Truncated object position at offset {offset}",
+                offset=offset,
+            )
+        # Audit v0.12.1 batch 5 (5.1): FFmpeg (and the BDA-derived community
+        # docs) order composition objects as ID/window/flags, POSITION x/y,
+        # THEN the optional crop rectangle — the old parser read crop first,
+        # mis-placing every cropped object from spec-compliant streams.
+        x, y = struct.unpack_from(">HH", payload, offset)
+        offset += 4
         crop: tuple[int, int, int, int] | None = None
         if cropped:
             if len(payload) - offset < 8:
@@ -506,13 +517,6 @@ def parse_pcs(payload: bytes) -> Pcs:
             crop_x, crop_y, crop_w, crop_h = struct.unpack_from(">HHHH", payload, offset)
             crop = (crop_x, crop_y, crop_w, crop_h)
             offset += 8
-        if len(payload) - offset < 4:
-            raise PgsParseError(
-                f"Truncated object position at offset {offset}",
-                offset=offset,
-            )
-        x, y = struct.unpack_from(">HH", payload, offset)
-        offset += 4
         objects.append(
             CompositionObject(
                 object_id=object_id,
@@ -962,9 +966,12 @@ def build_pcs_payload(
             flags |= 0x40
         out += struct.pack(">HB", placement.object_id, placement.window_id)
         out.append(flags)
+        # Audit v0.12.1 batch 5 (5.1): FFmpeg/BDA order — position BEFORE crop
+        # (the builder must match the fixed parser; the old writer used the
+        # same wrong order, hiding the parser defect in roundtrip tests).
+        out += struct.pack(">HH", placement.x, placement.y)
         if placement.crop is not None:
             out += struct.pack(">HHHH", *placement.crop)
-        out += struct.pack(">HH", placement.x, placement.y)
     return bytes(out)
 
 

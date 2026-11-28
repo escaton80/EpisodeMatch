@@ -35,6 +35,12 @@ logger = logging.getLogger(__name__)
 ProgressCallback = Callable[[str, int, int | None], None]  # (label, done, total)
 CancelCheck = Callable[[], bool]
 
+
+class BinaryDownloadCancelledError(BinaryDownloadError):
+    """User cancellation — audit v0.12.1 batch 5 (5.3): cancellations are
+    re-raised immediately and must never fall through to the next mirror
+    (the base class IS retried on other mirrors since the fallback fix)."""
+
 _FF_URLS = (
     "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
     "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip",
@@ -80,7 +86,7 @@ class DownloadResult:
 
 def _check_cancel(cancel: CancelCheck | None) -> None:
     if cancel is not None and cancel():
-        raise BinaryDownloadError("Download cancelled by user.")
+        raise BinaryDownloadCancelledError("Download cancelled by user.")
 
 
 # ---------------------------------------------------------------------------
@@ -314,7 +320,7 @@ class BinaryDownloader:
                     logger.info("seconv installed from %s: %s", url, ", ".join(installed))
                     return installed
                 errors.append(f"{url}: no seconv.exe found in archive")
-            except BinaryDownloadError:
+            except BinaryDownloadCancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - try the next mirror
                 logger.warning("seconv source failed: %s (%s)", url, exc)
@@ -348,7 +354,7 @@ class BinaryDownloader:
                     logger.info("ffmpeg tools installed from %s: %s", url, ", ".join(installed))
                     return installed
                 errors.append(f"{url}: no {list(wanted)} found in archive")
-            except BinaryDownloadError:
+            except BinaryDownloadCancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - try the next mirror
                 logger.warning("ffmpeg source failed: %s (%s)", url, exc)
@@ -384,7 +390,7 @@ class BinaryDownloader:
                     logger.info("MKVToolNix tools installed from %s: %s", archive_url, ", ".join(installed))
                     return installed
                 errors.append(f"{archive_url}: no {list(wanted)} found in archive")
-            except BinaryDownloadError:
+            except BinaryDownloadCancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - try the next candidate
                 logger.warning("MKVToolNix source failed: %s (%s)", archive_url, exc)

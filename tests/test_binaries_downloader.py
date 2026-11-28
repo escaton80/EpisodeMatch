@@ -822,3 +822,247 @@ class TestDebugVisualCommand:
         out = capsys.readouterr().out
         assert "series cast" in out and "Robert Picardo" in out
         assert "confirms the series" in out
+
+    def test_unprobable_file_scans_with_default_windows(self, tmp_path: Path, config: AppConfig, capsys: pytest.CaptureFixture, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Audit v0.12.1 batch 4 (4.4): a file whose ffprobe fails must still be
+        scanned with default windows — no UnboundLocalError, parseable --json."""
+
+        class FakeScanner:
+            def __init__(self, **kwargs) -> None:  # noqa: ANN003
+                self.last_timings = {"scene": 1.0, "extract": 1.0, "ocr": 1.0}
+
+            def debug_scan(self, mkv_path, *, duration_seconds=None, max_frames=None, chapter_marks=None):  # noqa: ANN001, ANN202
+                return []
+
+        class BrokenProbe:
+            def probe(self, path, **kwargs):  # noqa: ANN002, ANN003
+                raise EpisodeMatchError("ffprobe cannot read this file")
+
+        mkv = tmp_path / "broken.mkv"
+        mkv.write_bytes(b"\x1a\x45\xdf\xa3" + b"\x00" * 64)
+        monkeypatch.setattr("episodematch.main.FrameScanner", FakeScanner)
+        monkeypatch.setattr("episodematch.main.FfprobeReader", lambda *args, **kwargs: BrokenProbe())
+        monkeypatch.setattr("episodematch.main.ConfigStore.load", lambda self: config)
+        from episodematch.main import main
+
+        assert main(["debug-visual", str(mkv), "--json"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["duration_seconds"] is None
+        assert payload["frames"] == []
+
+
+def _fixed_match_report(folder: Path):
+    from episodematch.core.models import (
+        AssignmentEntry,
+        MatchCandidate,
+        SeasonAssignment,
+        SeriesInfo,
+    )
+    from episodematch.matcher.pipeline import ScanReport
+
+    series = SeriesInfo(name="Test Show", tmdb_id=1)
+    files = [folder / "title_t00.mkv", folder / "title_t01.mkv"]
+    entries = [
+        AssignmentEntry(
+            file_path=path,
+            season=1,
+            episode=number,
+            episode_title=f"Episode {number}",
+            confidence=0.9,
+            methods=["disc_db"],
+            reasoning=["MPLS match"],
+            evidence=[],
+        )
+        for number, path in enumerate(files, start=1)
+    ]
+    candidates = [MatchCandidate(file_path=path) for path in files]
+    assignment = SeasonAssignment(series=series, season=1, entries=entries, unassigned=[])
+    return ScanReport(assignment=assignment, candidates=candidates)
+
+
+class _FakeMatchPipeline:
+    """Returns a fixed report with two entries on the scanned folder's files."""
+
+    def __init__(self, config, *, database=None, progress=None) -> None:  # noqa: ANN001, ANN003
+        pass
+
+    def scan_folder(self, folder, *, series, season, options):  # noqa: ANN001, ANN002, ANN003
+        return _fixed_match_report(Path(folder))
+
+
+class TestMatchJsonContract:
+    """Audit v0.12.1 batch 4 (4.5): `match --json --rename --tag` must emit ONE
+    valid JSON document on stdout with rename/tag results as fields of the main
+    document — no trailing human-readable output."""
+
+    @staticmethod
+    def _patch_tagger(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        """A tagger that succeeds for E01 and fails for E02 (identified by
+        episode number — the entries are repointed to new names after rename)."""
+
+        class FakeResolver:
+            def __init__(self, bin_dir) -> None:  # noqa: ANN001
+                pass
+
+            def tool_path(self, name: str):  # noqa: ANN201
+                if name == "mkvpropedit":
+                    return tmp_path / "mkvpropedit.exe"
+                raise EpisodeMatchError(f"{name} not available")
+
+        class FakeTagger:
+            def __init__(self, propedit) -> None:  # noqa: ANN001
+                pass
+
+            def apply_entry(self, entry) -> None:  # noqa: ANN001
+                if entry.episode == 2:
+                    raise EpisodeMatchError("mkvpropedit failed")
+
+        # main.py imports ToolResolver at module top level — patch the name
+        # main.py actually uses; MkvTagger is imported locally per call.
+        monkeypatch.setattr("episodematch.main.ToolResolver", FakeResolver)
+        monkeypatch.setattr("episodematch.postprocess.mkv_tagger.MkvTagger", FakeTagger)
+
+    def test_json_rename_tag_single_document(self, tmp_path: Path, config: AppConfig, capsys: pytest.CaptureFixture, monkeypatch: pytest.MonkeyPatch) -> None:
+        folder = tmp_path / "rips"
+        folder.mkdir()
+        for name in ("title_t00.mkv", "title_t01.mkv"):
+            (folder / name).write_bytes(b"x" * 64)
+
+        monkeypatch.setattr("episodematch.main.ConfigStore.load", lambda self: config)
+        monkeypatch.setattr("episodematch.main.Pipeline", _FakeMatchPipeline)
+        self._patch_tagger(monkeypatch, tmp_path)
+
+        from episodematch.main import main
+
+        code = main(["match", str(folder), "--series", "Test Show", "--season", "1", "--json", "--rename", "--tag"])
+        out = capsys.readouterr().out
+        payload = json.loads(out)  # ONE document — anything trailing breaks this
+        assert payload["entries"], "report must carry the assignments"
+        assert payload["rename"]["renamed"] == 2
+        assert payload["rename"]["repointed"] == 2
+        # entries must reflect the POST-rename file names (repointed before printing)
+        renamed_names = {item["renamed_to"] for item in payload["rename"]["items"]}
+        assert all(item["file"] in renamed_names for item in payload["entries"])
+        # tag results are part of the same document; the fake tagger fails one file
+        assert payload["tag"]["tagged"] == 1
+        assert payload["tag"]["errors"], "one tag error must be visible in the JSON"
+        assert code == 1, "a tagging failure must surface in the exit code"
+
+
+class TestMatchTagExitCode:
+    """Audit v0.12.1 batch 4 (4.6): tagging failures must surface in the CLI
+    exit code — automation cannot otherwise detect failed header writes."""
+
+    def test_tag_failures_reflect_in_exit_code(self, tmp_path: Path, config: AppConfig, capsys: pytest.CaptureFixture, monkeypatch: pytest.MonkeyPatch) -> None:
+        folder = tmp_path / "rips"
+        folder.mkdir()
+        for name in ("title_t00.mkv", "title_t01.mkv"):
+            (folder / name).write_bytes(b"x" * 64)
+
+        monkeypatch.setattr("episodematch.main.ConfigStore.load", lambda self: config)
+        monkeypatch.setattr("episodematch.main.Pipeline", _FakeMatchPipeline)
+        TestMatchJsonContract._patch_tagger(monkeypatch, tmp_path)
+        from episodematch.main import main
+
+        code = main(["match", str(folder), "--series", "Test Show", "--season", "1", "--tag"])
+        assert code != 0, "a tagging failure must not exit 0"
+        assert code != 2, "it is a tool failure (1), not an unassigned result (2)"
+
+
+# ---------------------------------------------------------------------------
+# Audit v0.12.1 batch 5 — mirror fallback, read-only cache expiry, config path
+# ---------------------------------------------------------------------------
+
+
+class TestBinaryMirrorFallback:
+    """Audit v0.12.1 batch 5 (5.3): a failing mirror (BinaryDownloadError) must
+    NOT abort the remaining URLs — the download fails over to the next source.
+    Cancellation stays immediate (it never falls through to other mirrors)."""
+
+    @pytest.fixture(autouse=True)
+    def _tiny_archive_threshold(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("episodematch.core.bin_downloader._MIN_ARCHIVE_BYTES", 64)
+
+    def test_first_ffmpeg_mirror_failure_tries_next(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        archive = _zip_bytes(
+            {
+                "build/bin/ffmpeg.exe": b"MZ ffmpeg",
+                "build/bin/ffprobe.exe": b"MZ ffprobe",
+            }
+        )
+        requests: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            requests.append(url)
+            if "gyan.dev" in url:
+                # triggers BinaryDownloadError("suspiciously small") in _download_to
+                return httpx.Response(200, content=b"tiny", headers={"content-length": "10"})
+            return httpx.Response(200, content=archive, headers={"content-length": str(len(archive))})
+
+        monkeypatch.setattr("episodematch.core.bin_downloader.probe_version", lambda path, **k: "7.0")
+        downloader = BinaryDownloader(tmp_path / "bin", client=httpx.Client(transport=httpx.MockTransport(handler)))
+        result = downloader.fetch_ffmpeg()
+        assert len(requests) == 2, "the second mirror must be attempted after the first failed"
+        assert set(result) == {"ffmpeg", "ffprobe"}
+
+    def test_first_mkvtoolnix_candidate_failure_tries_next(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Release-listing unavailable → pinned fallback candidates; the first
+        failing candidate (.7z) must not abort the second (.zip)."""
+        archive = _zip_bytes({"mkvmerge.exe": b"MZ mkvmerge"})
+        requests: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            requests.append(url)
+            if url.endswith(".7z"):
+                return httpx.Response(200, content=b"tiny", headers={"content-length": "10"})
+            if url.endswith(".zip"):
+                return httpx.Response(200, content=archive, headers={"content-length": str(len(archive))})
+            return httpx.Response(404)  # release listing unavailable → pinned fallback
+
+        monkeypatch.setattr("episodematch.core.bin_downloader.probe_version", lambda path, **k: "84.0")
+        downloader = BinaryDownloader(tmp_path / "bin", client=httpx.Client(transport=httpx.MockTransport(handler)))
+        result = downloader.fetch_mkvtoolnix(wanted=("mkvmerge",))
+        assert len(requests) >= 2, "the next candidate must be attempted after a failure"
+        assert result == ["mkvmerge"]
+
+    def test_cancellation_is_not_swallowed_by_fallback(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from episodematch.core.bin_downloader import BinaryDownloadCancelledError
+
+        archive = _zip_bytes({"build/bin/ffmpeg.exe": b"MZ ffmpeg"})
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(200, content=archive, headers={"content-length": str(len(archive))})
+        )
+        downloader = BinaryDownloader(tmp_path / "bin", client=httpx.Client(transport=transport))
+        with pytest.raises(BinaryDownloadCancelledError):
+            downloader.fetch_ffmpeg(cancel=lambda: True)
+
+
+class TestReadOnlyCacheExpiry:
+    def test_expired_key_returns_miss_in_read_only(self, tmp_path: Path) -> None:
+        """Audit v0.12.1 batch 5 (5.4): an expired entry in a read-only cache
+        must read as a MISS — the old code tried to delete it and raised."""
+        db_path = tmp_path / "cache.sqlite3"
+        writer = CacheDatabase(db_path)
+        writer.put_json("expired", {"a": 1}, ttl_seconds=-1.0)
+        writer.close()
+
+        ro = CacheDatabase(db_path, read_only=True)
+        try:
+            assert ro.get_json("expired") is None
+            assert ro.get_json("missing") is None
+        finally:
+            ro.close()
+
+
+class TestConfigStoreDataDirOverride:
+    def test_env_override_moves_default_config_path(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Audit v0.12.1 batch 5 (5.5a): EPISODEMATCH_DATA_DIR must move the
+        DEFAULT config file location too — the store and the app must agree on
+        where config.json lives."""
+        from episodematch.core.config import ConfigStore
+
+        monkeypatch.setenv("EPISODEMATCH_DATA_DIR", str(tmp_path / "moved-data"))
+        store = ConfigStore()
+        assert store.path == tmp_path / "moved-data" / "config.json"

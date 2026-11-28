@@ -178,6 +178,15 @@ def score_episode_credits(
             candidates_for_hit = []
         for candidate in candidates_for_hit:
             normalized_candidate = _normalize_title(candidate)
+            # Audit v0.12.1 batch 2 (2.5): an exact normalized episode-title
+            # match wins BEFORE the series-logo filter — an episode title can
+            # legitimately contain the series name ("The Office Olympics" vs
+            # series "The Office"), which the partial_ratio guard would
+            # otherwise discard as show-generic.
+            if normalized_candidate and normalized_candidate == normalized_title:
+                if best_title_ratio < 100.0:
+                    best_title, best_title_ratio = candidate, 100.0
+                continue
             # a) show-generic filter: the candidate IS (or is embedded in) the
             # series name -> the series logo, never an episode discriminator.
             if series_normalized and normalized_candidate:

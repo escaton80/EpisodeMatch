@@ -7,6 +7,7 @@ rate limited with a token bucket and cached in SQLite with a TTL.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import threading
 import time
@@ -72,6 +73,10 @@ class TmdbClient:
         self._api_key = api_key
         self._cache = cache
         self._client = client
+        # Audit v0.12.1 batch 1 (1.5): namespace the cache by a non-reversible
+        # key fingerprint — results cached under one API key must never be
+        # served to a client configured with a different key.
+        self._cache_namespace = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
         self._owns_client = client is None
         self._bucket = TokenBucket()
 
@@ -88,7 +93,7 @@ class TmdbClient:
     # -- low-level ----------------------------------------------------------------
 
     def _get(self, path: str, params: dict[str, Any] | None = None, *, cache_ttl: float = _DEFAULT_TTL) -> dict:
-        cache_key = f"tmdb:{path}:{sorted((params or {}).items())}"
+        cache_key = f"tmdb:{self._cache_namespace}:{path}:{sorted((params or {}).items())}"
         if self._cache is not None:
             cached = self._cache.get_json(cache_key)
             if cached is not None:
@@ -110,7 +115,21 @@ class TmdbClient:
                 provider="tmdb",
                 status_code=response.status_code,
             )
-        payload = response.json()
+        # Audit v0.12.1 batch 1 (1.4): a 200 response can still be a proxy/CDN
+        # HTML page or an unexpected JSON shape — normalize both into a
+        # catchable ProviderError and never cache either.
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise ProviderError(
+                f"TMDB returned a 200 response that is not JSON for {path}: {response.text[:150]!r}",
+                provider="tmdb",
+            ) from exc
+        if not isinstance(payload, dict):
+            raise ProviderError(
+                f"TMDB returned unexpected JSON for {path}: expected an object, got {type(payload).__name__}",
+                provider="tmdb",
+            )
         if self._cache is not None:
             self._cache.put_json(cache_key, payload, ttl_seconds=cache_ttl)
         return payload

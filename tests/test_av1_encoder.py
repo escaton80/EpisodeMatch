@@ -107,3 +107,106 @@ class TestStderrDrain:
         # stderr must be drained while/concurrently-with wait(), not only after
         # wait() returned (that ordering deadlocks a real pipe).
         assert events.index("stderr_read") < events.index("wait_returned")
+
+
+# ---------------------------------------------------------------------------
+# Audit v0.12.1 batch 3 — no-clobber commit + interrupted-job requeue
+# ---------------------------------------------------------------------------
+
+import io  # noqa: E402
+
+import episodematch.postprocess.av1_encoder as av1_module  # noqa: E402
+
+
+def _fake_ffmpeg_process(tmp_path: Path):
+    """FakeProcess in the TestStderrDrain style: writes the encoded temp output
+    and exits 0 — enough for the DONE path (temp_target.replace(destination))."""
+
+    class FakeStderr:
+        data = ""
+
+        def read(self, *args: object) -> str:
+            return self.data
+
+    class FakeProcess:
+        def __init__(self) -> None:
+            self.stdout = io.StringIO("out_time_us=1000000\n" * 10)
+            self.stderr = FakeStderr()
+            self.returncode = 0
+
+        def wait(self, timeout=None) -> int:
+            (tmp_path / "title_t00.av1.encoding.mkv").write_bytes(b"encoded")
+            return 0
+
+        def kill(self) -> None: ...
+
+        def terminate(self) -> None: ...
+
+    return FakeProcess()
+
+
+class TestAv1NoClobber:
+    """Audit 3.4: a destination that appears AFTER queueing (external process,
+    later-created file, app pause) must never be replaced by the final commit —
+    the job fails instead, unless the job was queued with overwrite=True."""
+
+    def test_destination_created_after_queueing_is_not_replaced(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        source = tmp_path / "title_t00.mkv"
+        source.write_bytes(b"x")
+        encoder = Av1EncoderQueue(tmp_path / "ffmpeg.exe", state_path=tmp_path / "queue.json")
+        job = encoder.add_job(source)
+
+        destination = tmp_path / "title_t00.av1.mkv"
+        destination.write_bytes(b"APPEARED LATER")
+
+        popen_calls: list[int] = []
+
+        def no_popen(*args: object, **kwargs: object) -> None:
+            popen_calls.append(1)
+            raise AssertionError("must not encode over an existing destination")
+
+        monkeypatch.setattr(av1_module.subprocess, "Popen", no_popen)
+        encoder.run()
+
+        assert job.status == JobStatus.FAILED
+        assert "exists" in (job.error or "")
+        assert destination.read_bytes() == b"APPEARED LATER"
+        assert popen_calls == []
+
+    def test_overwrite_job_replaces_existing_destination(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        source = tmp_path / "title_t00.mkv"
+        source.write_bytes(b"x")
+        existing = tmp_path / "title_t00.av1.mkv"
+        existing.write_bytes(b"old encode")
+        encoder = Av1EncoderQueue(tmp_path / "ffmpeg.exe", state_path=tmp_path / "queue.json")
+        job = encoder.add_job(source, existing, overwrite=True)
+        assert job.overwrite is True  # the flag persists with the job
+
+        monkeypatch.setattr(av1_module.subprocess, "Popen", lambda *a, **k: _fake_ffmpeg_process(tmp_path))
+        encoder.run()
+
+        assert job.status == JobStatus.DONE
+        assert existing.read_bytes() == b"encoded"
+
+
+class TestAv1Resume:
+    """Audit 3.5: a persisted RUNNING job is a leftover from a previous
+    process — requeue it on load instead of leaving it stuck forever."""
+
+    def test_persisted_running_job_is_requeued_on_restart(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        source = tmp_path / "title_t00.mkv"
+        source.write_bytes(b"x")
+        state_path = tmp_path / "queue.json"
+
+        encoder1 = Av1EncoderQueue(tmp_path / "ffmpeg.exe", state_path=state_path)
+        job1 = encoder1.add_job(source)
+        job1.status = JobStatus.RUNNING  # simulate a crash mid-encode
+        encoder1._save_state()
+
+        encoder2 = Av1EncoderQueue(tmp_path / "ffmpeg.exe", state_path=state_path)
+        assert encoder2.jobs[0].status == JobStatus.PENDING
+        assert encoder2.pending_jobs(), "the requeued job must be runnable"
+
+        monkeypatch.setattr(av1_module.subprocess, "Popen", lambda *a, **k: _fake_ffmpeg_process(tmp_path))
+        encoder2.run()
+        assert encoder2.jobs[0].status == JobStatus.DONE

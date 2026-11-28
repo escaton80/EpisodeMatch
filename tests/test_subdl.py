@@ -529,3 +529,216 @@ class TestSubdlThrottleRetry:
         with pytest.raises(RateLimitError):
             client._get("https://api3.subdl.com/api/v1/subtitles", {"film_name": "x"})
         assert calls["n"] == 3  # initial + 2 retries
+
+
+# ---------------------------------------------------------------------------
+# Audit v0.12.1 batch 1 — download URL guard + season-pack member selection
+# ---------------------------------------------------------------------------
+
+
+def _srt(text_lines: list[str]) -> bytes:
+    payload = "".join(
+        f"{i + 1}\n00:00:{i + 1:02d},000 --> 00:00:{i + 2:02d},000\n{line}\n\n"
+        for i, line in enumerate(text_lines)
+    )
+    return payload.encode("utf-8")
+
+
+def _pack_entry(url: str, *, episode: Any = None, full_season: bool = False) -> dict[str, Any]:
+    entry = _subtitle_entry("pack", url, episode=episode)
+    if full_season:
+        entry["full_season"] = True
+    return entry
+
+
+class TestSubDlDownloadGuard:
+    """Audit 1.2: absolute result URLs are only fetched when they point at the
+    expected HTTPS host; redirects outside the host are not followed."""
+
+    def test_foreign_host_result_url_is_skipped(self) -> None:
+        requests_seen: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            requests_seen.append(url)
+            if url.startswith("https://api3.subdl.com/api/v1/subtitles"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": True,
+                        "subtitles": [
+                            _subtitle_entry("bad", "https://attacker.example/ref.zip"),
+                            _subtitle_entry("good", "/subtitle/good.zip"),
+                        ],
+                    },
+                )
+            if url == "https://dl.subdl.com/subtitle/good.zip":
+                return httpx.Response(200, content=_zip_bytes(("Show.S01E01.srt", _SRT_BYTES)))
+            return httpx.Response(404)
+
+        client = _make_client(handler)
+        transcript = client.reference_transcript(tmdb_id=1, season=1, episode=1, languages="en")
+        assert transcript is not None, "the legit candidate must still be used"
+        assert not any("attacker.example" in url for url in requests_seen)
+
+    def test_insecure_http_result_url_is_skipped(self) -> None:
+        requests_seen: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            requests_seen.append(url)
+            if url.startswith("https://api3.subdl.com/api/v1/subtitles"):
+                return httpx.Response(
+                    200,
+                    json={"status": True, "subtitles": [_subtitle_entry("insecure", "http://dl.subdl.com/subtitle/x.zip")]},
+                )
+            return httpx.Response(404)
+
+        client = _make_client(handler)
+        assert client.reference_transcript(tmdb_id=1, season=1, episode=1, languages="en") is None
+        assert not any(url.startswith("http://") for url in requests_seen)
+
+    def test_redirect_to_foreign_host_is_not_followed(self) -> None:
+        requests_seen: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            requests_seen.append(url)
+            if url.startswith("https://api3.subdl.com/api/v1/subtitles"):
+                return httpx.Response(200, json={"status": True, "subtitles": [_subtitle_entry("redir", "/subtitle/redir.zip")]})
+            if url == "https://dl.subdl.com/subtitle/redir.zip":
+                return httpx.Response(302, headers={"location": "https://attacker.example/steal.zip"})
+            if "attacker.example" in url:
+                raise AssertionError("redirect outside dl.subdl.com must not be followed")
+            return httpx.Response(404)
+
+        client = _make_client(handler)
+        assert client.reference_transcript(tmdb_id=1, season=1, episode=1, languages="en") is None
+        assert not any("attacker.example" in url for url in requests_seen)
+
+
+class TestSubDlSeasonPack:
+    """Audit 1.3: season/range ZIPs must select the member that carries the
+    REQUESTED episode — via unambiguous SxxEyy / NxNN / Exx patterns (no bare
+    3-digit numbers) — and the per-member cache must keep episodes apart."""
+
+    def _pack_client(self, members: list[tuple[str, bytes]]) -> tuple[SubDlClient, list[str]]:
+        downloads: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if url.startswith("https://api3.subdl.com/api/v1/subtitles"):
+                return httpx.Response(200, json={"status": True, "subtitles": [_pack_entry("/pack.zip", full_season=True)]})
+            if url == "https://dl.subdl.com/pack.zip":
+                downloads.append(url)
+                return httpx.Response(200, content=_zip_bytes(*members))
+            return httpx.Response(404)
+
+        return _make_client(handler), downloads
+
+    def test_season_pack_picks_requested_episode_member(self) -> None:
+        client, _downloads = self._pack_client(
+            [
+                ("Show.S01E01.GROUP.srt", _srt(["E01 line one", "E01 line two", "E01 line three", "E01 line four"])),
+                ("Show.S01E02.GROUP.srt", _srt(["E02 line one"])),
+            ]
+        )
+        transcript = client.reference_transcript(tmdb_id=1, season=1, episode=2, languages="en")
+        assert transcript is not None
+        assert [line.text for line in transcript.lines] == ["E02 line one"]
+
+    def test_nxnn_pattern_matches(self) -> None:
+        client, _downloads = self._pack_client(
+            [
+                ("Show.1x05.GROUP.srt", _srt(["S01E05 line", "extra", "extra", "extra"])),
+                ("Show.2x05.GROUP.srt", _srt(["S02E05 line"])),
+            ]
+        )
+        transcript = client.reference_transcript(tmdb_id=1, season=2, episode=5, languages="en")
+        assert transcript is not None
+        assert [line.text for line in transcript.lines] == ["S02E05 line"]
+
+    def test_e_only_pattern_matches(self) -> None:
+        client, _downloads = self._pack_client(
+            [
+                ("Subtitle.E05.xviD.srt", _srt(["E05 line"])),
+                ("Subtitle.E01.xviD.srt", _srt(["E01 line", "extra", "extra", "extra"])),
+            ]
+        )
+        transcript = client.reference_transcript(tmdb_id=1, season=1, episode=5, languages="en")
+        assert transcript is not None
+        assert [line.text for line in transcript.lines] == ["E05 line"]
+
+    def test_bare_numbers_do_not_match(self) -> None:
+        """A bare '205' inside a member name must NOT be read as episode 5 —
+        no separator means no match (years, codec tags, quality tags)."""
+        client, _downloads = self._pack_client(
+            [
+                ("Movie.205.GROUP.srt", _srt(["205 line", "extra", "extra", "extra"])),
+                ("Random.Other.Release.srt", _srt(["other line"])),
+            ]
+        )
+        assert client.reference_transcript(tmdb_id=1, season=2, episode=5, languages="en") is None
+
+    def test_wrong_season_member_is_rejected(self) -> None:
+        client, _downloads = self._pack_client(
+            [
+                ("Show.S03E05.GROUP.srt", _srt(["S03E05 line", "extra", "extra", "extra"])),
+            ]
+        )
+        assert client.reference_transcript(tmdb_id=1, season=2, episode=5, languages="en") is None
+
+    def test_ambiguous_member_names_abstain(self) -> None:
+        """ZIP with several SRTs but no identifiable episode member must be
+        skipped entirely — the old 'most lines wins' fallacy is gone."""
+        client, _downloads = self._pack_client(
+            [
+                ("a.srt", _srt(["a line", "extra", "extra", "extra"])),
+                ("b.srt", _srt(["b line"])),
+            ]
+        )
+        assert client.reference_transcript(tmdb_id=1, season=1, episode=1, languages="en") is None
+
+    def test_single_member_zip_still_works_without_pattern(self) -> None:
+        """Per-episode ZIPs with one generically named SRT keep working."""
+        client, _downloads = self._pack_client([("subs.srt", _SRT_BYTES)])
+        transcript = client.reference_transcript(tmdb_id=1, season=1, episode=1, languages="en")
+        assert transcript is not None and len(transcript.lines) == 2
+
+    def test_cache_keeps_members_apart(self, tmp_path: Path) -> None:
+        from episodematch.core.database import CacheDatabase
+
+        client, downloads = self._pack_client(
+            [
+                ("Show.S01E01.GROUP.srt", _srt(["E01 line one", "E01 line two"])),
+                ("Show.S01E02.GROUP.srt", _srt(["E02 line one"])),
+            ]
+        )
+        client._cache = CacheDatabase(tmp_path / "cache.db")  # attach after construction (test-only)
+        episode2 = client.reference_transcript(tmdb_id=1, season=1, episode=2, languages="en")
+        assert episode2 is not None and [line.text for line in episode2.lines] == ["E02 line one"]
+        episode1 = client.reference_transcript(tmdb_id=1, season=1, episode=1, languages="en")
+        assert episode1 is not None and [line.text for line in episode1.lines] == ["E01 line one", "E01 line two"]
+        assert len(downloads) == 1, "second episode must be served from the per-member cache"
+
+
+class TestSubDlThrottleFailFast:
+    """Audit v0.12.1 batch 5 (5.5c): the RAW retry-after hint must be compared
+    against the retry cap BEFORE clamping — a long daily-quota hint (3600 s)
+    must fail fast instead of sleeping twice for 15 s and firing a third
+    request into an exhausted quota."""
+
+    def test_long_retry_after_fails_fast_without_extra_requests(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        sleeps: list[float] = []
+        monkeypatch.setattr("episodematch.providers.subdl.time.sleep", lambda seconds: sleeps.append(seconds))
+        calls = {"n": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls["n"] += 1
+            return httpx.Response(429, json={"error": "service_busy", "retryAfterSeconds": 3600})
+
+        client = _make_client(handler)
+        with pytest.raises(RateLimitError):
+            client._get("https://api3.subdl.com/api/v1/subtitles", {"film_name": "x"})
+        assert calls["n"] == 1, "a 3600 s hint must not be retried as a 15 s throttle"
+        assert sleeps == []

@@ -20,11 +20,18 @@ from episodematch.core.database import CacheDatabase
 from episodematch.core.exceptions import ProviderError, RateLimitError
 from episodematch.core.models import SubtitleLine, Transcript
 from episodematch.extractors.subtitle_extractor import parse_srt
+from episodematch.providers.url_guard import UrlPolicyError, fetch_with_validated_redirects
 
 logger = logging.getLogger(__name__)
 
 OSDT_API_BASE = "https://api.opensubtitles.com/api/v1"
 _HASH_CHUNK = 64 * 1024
+
+# Audit v0.12.1 batch 1 (1.1): the /download endpoint returns arbitrary file
+# links. They are fetched on a credential-free client and only within this
+# host allowlist (subdomains included: dl./www./s1. all pass). Known CDN
+# hosts can be appended here — scheme must stay HTTPS in every case.
+OSDT_DOWNLOAD_HOSTS = ("opensubtitles.org",)
 
 #: Reset windows <= this many seconds are treated as short-lived throttling
 #: (wait + retry) instead of a hard daily quota (give up).
@@ -86,6 +93,7 @@ class OpenSubtitlesClient:
         cache: CacheDatabase | None = None,
         *,
         client: httpx.Client | None = None,
+        download_client: httpx.Client | None = None,
         subtitle_dir: Path | None = None,
     ) -> None:
         if not api_key:
@@ -97,6 +105,7 @@ class OpenSubtitlesClient:
         self._api_key = api_key
         self._cache = cache
         self._client = client
+        self._download_client = download_client
         self._owns_client = client is None
         self._subtitle_dir = Path(subtitle_dir) if subtitle_dir else Path.cwd() / "data" / "subtitles"
         self._subtitle_dir.mkdir(parents=True, exist_ok=True)
@@ -117,6 +126,22 @@ class OpenSubtitlesClient:
                 headers={"Api-Key": self._api_key, "User-Agent": "EpisodeMatch v0.1.0"},
             )
         return self._client
+
+    @property
+    def download_client(self) -> httpx.Client:
+        """Credential-free client for /download file links (audit 1.1).
+
+        Carries NO Api-Key header and never follows redirects itself — the
+        redirect chain is walked by :func:`fetch_with_validated_redirects` so
+        every hop stays on the allowlist.
+        """
+        if self._download_client is None:
+            self._download_client = httpx.Client(
+                follow_redirects=False,
+                timeout=60.0,
+                headers={"User-Agent": "EpisodeMatch v0.1.0"},
+            )
+        return self._download_client
 
     # -- low level ------------------------------------------------------------------
 
@@ -285,8 +310,21 @@ class OpenSubtitlesClient:
         link = payload.get("link")
         if not link:
             raise ProviderError(f"OpenSubtitles download link missing for file {file_id}", provider="opensubtitles")
+        # Audit 1.1: fetch the link on the credential-free client, HTTPS-only,
+        # allowlisted hosts (incl. subdomains), redirect hops validated too —
+        # a compromised/redirecting link host must never see the API key.
         try:
-            response = self.client.get(str(link))
+            response = fetch_with_validated_redirects(
+                self.download_client, str(link), allowed_hosts=OSDT_DOWNLOAD_HOSTS
+            )
+        except UrlPolicyError as exc:
+            raise ProviderError(
+                f"OpenSubtitles download link rejected (HTTPS + host policy): {exc}",
+                provider="opensubtitles",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise ProviderError(f"Subtitle download failed: {exc}", provider="opensubtitles") from exc
+        try:
             response.raise_for_status()
         except httpx.HTTPError as exc:
             raise ProviderError(f"Subtitle download failed: {exc}", provider="opensubtitles") from exc

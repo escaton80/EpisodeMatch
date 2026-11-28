@@ -391,3 +391,28 @@ class TestRockosCalibration:
         real = _hit(timestamp_seconds=200.0, title_candidates=["The Good, The Bad and The Wallaby"])
         score = score_episode_credits([real], guide.episodes[0], series=guide.series)
         assert score.title_ratio >= 80.0 and score.score >= 0.35 * 0.8
+
+
+class TestSeriesLogoExactTitle:
+    """Audit v0.12.1 batch 2 (2.5): an exact episode-title match wins BEFORE the
+    series-logo filter — 'The Office Olympics' must match even though the
+    series name is embedded; the bare logo stays filtered."""
+
+    def _episode(self) -> EpisodeInfo:
+        return EpisodeInfo(season=1, episode=1, title="The Office Olympics", plot="a paper-airplane contest")
+
+    def _series(self) -> SeriesInfo:
+        return SeriesInfo(name="The Office", tmdb_id=1, imdb_id="tt1", first_air_year=2005)
+
+    def test_exact_episode_title_containing_series_name_matches(self) -> None:
+        hit = _hit(title_candidates=["The Office Olympics"])
+        score = score_episode_credits([hit], self._episode(), series=self._series())
+        assert score.title_ratio == pytest.approx(100.0)
+        assert score.best_title_match == "The Office Olympics"
+        assert score.score == pytest.approx(0.35)
+
+    def test_bare_series_logo_still_filtered(self) -> None:
+        hit = _hit(title_candidates=["THE OFFICE"])
+        score = score_episode_credits([hit], self._episode(), series=self._series())
+        assert score.title_ratio == 0.0
+        assert score.score == 0.0

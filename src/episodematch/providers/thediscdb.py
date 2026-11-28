@@ -437,6 +437,28 @@ class TheDiscDbClient:
 
     # -- series discovery ----------------------------------------------------------
 
+    @staticmethod
+    def _expect_json_list(response: httpx.Response, *, what: str) -> list[dict[str, Any]]:
+        """Audit v0.12.1 batch 1 (1.4): a 200 response can still be an API
+        error object ({"message": "API rate limit exceeded"}) or another
+        unexpected shape — normalize into a catchable ProviderError and never
+        let raw payloads (or errors) reach the cache.
+        """
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise ProviderError(
+                f"TheDiscDb returned a 200 response that is not JSON for {what}: {response.text[:150]!r}",
+                provider="thediscdb",
+            ) from exc
+        if not isinstance(payload, list):
+            raise ProviderError(
+                f"TheDiscDb returned unexpected JSON for {what}: expected a list, "
+                f"got {type(payload).__name__} (API error object?)",
+                provider="thediscdb",
+            )
+        return [item for item in payload if isinstance(item, dict)]
+
     def list_series(self, *, refresh: bool = False) -> list[str]:
         """List series folder names (e.g. ``24 (2001)``), cached for a week."""
         if self._cache is not None and not refresh:
@@ -448,7 +470,11 @@ class TheDiscDbClient:
             response.raise_for_status()
         except httpx.HTTPError as exc:
             raise ProviderError(f"Cannot list TheDiscDb series: {exc}", provider="thediscdb") from exc
-        names = [str(item["name"]) for item in response.json() if item.get("type") == "dir"]
+        names = [
+            str(item["name"])
+            for item in self._expect_json_list(response, what="series listing")
+            if item.get("type") == "dir" and item.get("name")
+        ]
         if self._cache is not None:
             self._cache.put_json("thediscdb:series-listing", names, ttl_seconds=_SERIES_LISTING_TTL)
         return names
@@ -474,7 +500,11 @@ class TheDiscDbClient:
                 f"Cannot list releases of {series_folder!r}: {exc}",
                 provider="thediscdb",
             ) from exc
-        names = [str(item["name"]) for item in response.json() if item.get("type") == "dir"]
+        names = [
+            str(item["name"])
+            for item in self._expect_json_list(response, what=f"releases of {series_folder!r}")
+            if item.get("type") == "dir" and item.get("name")
+        ]
         if self._cache is not None:
             self._cache.put_json(cache_key, names, ttl_seconds=_SERIES_LISTING_TTL)
         return names
@@ -500,7 +530,9 @@ class TheDiscDbClient:
                     provider="thediscdb",
                 ) from exc
             file_names = [
-                str(item["name"]) for item in response.json() if str(item.get("name", "")).startswith("disc") and str(item.get("name", "")).endswith(".json")
+                str(item["name"])
+                for item in self._expect_json_list(response, what=f"release {release_folder!r} of {series_folder!r}")
+                if str(item.get("name", "")).startswith("disc") and str(item.get("name", "")).endswith(".json")
             ]
             if self._cache is not None:
                 self._cache.put_json(listing_key, file_names, ttl_seconds=_SERIES_LISTING_TTL)
