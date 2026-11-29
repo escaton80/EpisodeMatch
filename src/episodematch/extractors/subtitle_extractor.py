@@ -376,8 +376,16 @@ class SubtitleExtractor:
                 max_events=ocr_max_events,
             )
         if track.subtitle_format is SubtitleFormat.VOB:
-            raise ExtractionError(
-                "VOB (DVD) subtitles are image-based; only text tracks and PGS are supported"
+            # Audit follow-up (user request): DVD VobSub tracks are no longer
+            # rejected — they take the same image-subtitle chain as PGS:
+            # mkvextract dumps .idx/.sub, seconv converts to a Blu-ray SUP,
+            # the existing PGS parser + OCR reads it.
+            return self._extract_vobsub(
+                mkv,
+                track,
+                duration_seconds=duration_seconds,
+                window_minutes=window_minutes,
+                max_events=ocr_max_events,
             )
         return self._extract_text(mkv, track)
 
@@ -594,6 +602,111 @@ class SubtitleExtractor:
             if not self._keep_temp_files:
                 sup_path.with_suffix(".srt").unlink(missing_ok=True)
 
+    def _extract_vobsub(
+        self,
+        mkv: MkvFile,
+        track: StreamInfo,
+        *,
+        duration_seconds: float | None,
+        window_minutes: float | None,
+        max_events: int,
+    ) -> Transcript:
+        """DVD VobSub (image-based) track: mkvextract dumps the ``.idx``/``.sub``
+        pair, seconv converts it to a Blu-ray SUP (rendering the DVD bitmaps
+        correctly — measured far better than seconv's own nOCR on DVD fonts),
+        and the existing PGS parser + OCR pipeline reads it.
+
+        Requires mkvextract + seconv (both auto-loaded by ``fetch-tools``);
+        there is no in-Python VobSub decoder.
+
+        The FULL track is OCR'd — deliberately no window filter and no event
+        cap (both parameters are accepted but ignored): the dialog coverage
+        score needs the whole film, and a capped transcript capped the
+        reference coverage at ~10 %, producing plot-only misassignments at
+        ~21 % confidence. RapidOCR on the seconv-rendered SUP bitmaps is
+        cheap enough for the full track (the pgs-se-cli path OCRs the full
+        track too).
+        """
+        if self._mkvextract is None or not self._mkvextract.is_file():
+            raise ExtractionError(
+                f"mkvextract is required to extract VobSub tracks from {mkv.path.name}",
+                hint="Run 'episodematch fetch-tools'.",
+            )
+        if self._seconv is None or not self._seconv.is_file():
+            raise ExtractionError(
+                f"seconv.exe is required to convert VobSub track {track.index} of {mkv.path.name}",
+                hint="Run 'episodematch fetch-tools' (places seconv into ./bin/SubtitleEdit).",
+            )
+        idx_path = self._work_dir / f"{mkv.path.stem}.track{track.index}.idx"
+        sup_path = idx_path.with_suffix(".sup")
+        try:
+            dump_command = [
+                str(self._mkvextract),
+                "tracks",
+                str(mkv.path),
+                f"{track.index}:{idx_path}",
+            ]
+            try:
+                completed = subprocess.run(
+                    dump_command,
+                    capture_output=True,
+                    text=True, encoding="utf-8", errors="replace",
+                    timeout=600,
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise ExtractionError(f"mkvextract failed to run: {exc}") from exc
+            if completed.returncode != 0 or not idx_path.is_file():
+                raise ExtractionError(
+                    f"mkvextract failed to dump VobSub track {track.index} of {mkv.path.name}: "
+                    f"{(completed.stderr or completed.stdout or '')[:300]}"
+                )
+            convert_command = [str(self._seconv), str(idx_path), "--format", "sup"]
+            try:
+                completed = subprocess.run(
+                    convert_command,
+                    capture_output=True,
+                    text=True, encoding="utf-8", errors="replace",
+                    timeout=self._subtitle_edit_timeout,
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise ExtractionError(f"seconv failed to run: {exc}") from exc
+            if completed.returncode != 0 or not sup_path.is_file():
+                raise ExtractionError(
+                    f"seconv failed to convert VobSub track {track.index} of {mkv.path.name}: "
+                    f"{(completed.stderr or completed.stdout or '')[:300]}"
+                )
+            # Full-track decode: no pts_windows restriction (the SUP bitmaps
+            # are already rendered by seconv — per-event cost is just OCR).
+            events = PgsSupParser().parse_file(sup_path)
+        finally:
+            if not self._keep_temp_files:
+                idx_path.unlink(missing_ok=True)
+                idx_path.with_suffix(".sub").unlink(missing_ok=True)
+                sup_path.unlink(missing_ok=True)
+        events = [event for event in events if not event.is_empty]
+        lines: list[SubtitleLine] = []
+        for event in events:
+            text = self._ocr_event(event, lines_only=True)
+            if text:
+                lines.append(
+                    SubtitleLine(
+                        start_seconds=event.start_seconds,
+                        end_seconds=event.end_seconds,
+                        text=text,
+                        confidence=None,
+                    )
+                )
+        return Transcript(
+            source="vobsub-ocr",
+            language=track.language,
+            track_index=track.index,
+            lines=lines,
+        )
+
     def _convert_pgs_via_se_cli(
         self,
         mkv: MkvFile,
@@ -746,11 +859,18 @@ class SubtitleExtractor:
             hint="Ensure ffmpeg (or mkvextract) is installed: episodematch fetch-tools",
         )
 
-    def _ocr_event(self, event: PgsEvent) -> str:
-        """OCR all bitmaps of one event; returns the joined text (may be empty)."""
+    def _ocr_event(self, event: PgsEvent, *, lines_only: bool = False) -> str:
+        """OCR all bitmaps of one event; returns the joined text (may be empty).
+
+        ``lines_only=True`` uses the alpha row-split + recognition-only fast
+        path (audit follow-up: ~10x faster on subtitle bitmaps) when the
+        backend supports it; backends without that method fall back to the
+        normal recognize.
+        """
         if self._ocr is None:
             return ""
         lut = event.lut_or_default()
+        fast_available = lines_only and hasattr(self._ocr, "recognize_lines_only")
         texts: list[str] = []
         for bitmap in event.bitmaps:
             try:
@@ -759,7 +879,10 @@ class SubtitleExtractor:
                 logger.debug("Bitmap render failed (object %d): %s", bitmap.object_id, exc)
                 continue
             try:
-                result = self._ocr.recognize(prepare_for_ocr(image))
+                if fast_available:
+                    result = self._ocr.recognize_lines_only(image)
+                else:
+                    result = self._ocr.recognize(prepare_for_ocr(image))
             except Exception as exc:  # noqa: BLE001
                 logger.debug("OCR failed on event at %.2fs: %s", event.start_seconds, exc)
                 continue

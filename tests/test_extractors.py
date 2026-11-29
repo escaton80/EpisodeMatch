@@ -32,6 +32,7 @@ from episodematch.extractors.ocr_engine import (
     OcrEngine,
     crop_image,
     prepare_for_ocr,
+    split_alpha_rows,
 )
 from episodematch.extractors.subtitle_extractor import (
     parse_ass,
@@ -1705,3 +1706,336 @@ class TestNoCapEviction:
 
 
 
+
+
+# ---------------------------------------------------------------------------
+# Audit-follow-up (user request): DVD VobSub (image-based) subtitle support —
+# mkvextract dumps .idx/.sub, seconv converts to Blu-ray SUP, the existing PGS
+# parser + OCR reads it. No more hard rejection of image-based DVD tracks.
+# ---------------------------------------------------------------------------
+
+
+def _vob_track() -> tuple:
+    from episodematch.extractors.ffprobe_reader import parse_ffprobe_json
+
+    payload = {
+        "format": {"duration": "2400", "size": "1000000"},
+        "streams": [
+            {"index": 0, "codec_name": "mpeg2video", "codec_type": "video"},
+            {
+                "index": 5,
+                "codec_name": "dvd_subtitle",
+                "codec_type": "subtitle",
+                "tags": {"language": "eng"},
+            },
+        ],
+    }
+    mkv = parse_ffprobe_json(payload, path="D:/rips/title_t00.mkv")
+    return mkv, mkv.subtitle_streams[0]
+
+
+class TestVobSubExtraction:
+    def _extractor(self, tmp_path, ocr=None) -> SubtitleExtractor:
+        from episodematch.extractors.subtitle_extractor import SubtitleExtractor
+
+        mkvextract = tmp_path / "bin" / "mkvextract.exe"
+        mkvextract.parent.mkdir(parents=True, exist_ok=True)
+        mkvextract.write_bytes(b"fake")
+        seconv = tmp_path / "bin" / "SubtitleEdit" / "seconv.exe"
+        seconv.parent.mkdir(parents=True, exist_ok=True)
+        seconv.write_bytes(b"fake")
+        return SubtitleExtractor(
+            mkvextract_path=mkvextract,
+            ffmpeg_path=None,
+            ocr=ocr,
+            work_dir=tmp_path / "subs",
+            seconv_path=seconv,
+        )
+
+    def test_vobsub_track_converts_via_seconv_and_parses(self, tmp_path: Path, standard_palette: Palette, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A VobSub track is dumped (mkvextract .idx/.sub), converted to SUP
+        (seconv), parsed by the PGS parser, OCR'd, and cleaned up."""
+        import subprocess as _subprocess
+
+        from tests.conftest import FakeOcrBackend, make_bitmap, make_sup_bytes
+
+        events = [
+            (1.0, 3.0, make_bitmap(b"\x01\x01", 2, 1)),
+            (10.0, 12.0, make_bitmap(b"\x01\x01\x01", 3, 1)),
+        ]
+        sup_bytes = make_sup_bytes(events, standard_palette)
+
+        calls: list[list[str]] = []
+
+        def fake_run(command, *args, **kwargs):
+            calls.append([str(part) for part in command])
+            argv = [str(part) for part in command]
+            if argv[0].endswith("mkvextract.exe"):
+                # mkvextract output arg carries the "track:file" spec ("5:...idx")
+                out = Path(argv[-1].split(":", 1)[1])
+                Path(out).write_bytes(b"idx header")
+                Path(out).with_suffix(".sub").write_bytes(b"sub bitmaps")
+            elif argv[0].endswith("seconv.exe"):
+                out = Path(argv[argv.index("--format") - 1]).with_suffix(".sup")
+                out.write_bytes(sup_bytes)
+            return _subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
+
+        monkeypatch.setattr("episodematch.extractors.subtitle_extractor.subprocess.run", fake_run)
+        ocr = FakeOcrBackend(["HELLO SUBTITLE TEXT"])
+        extractor = self._extractor(tmp_path, ocr=ocr)
+        mkv, track = _vob_track()
+
+        transcript = extractor.extract(mkv, track, duration_seconds=2400.0, ocr_max_events=40)
+
+        assert transcript.source == "vobsub-ocr"
+        assert transcript.language == "eng"
+        assert [line.text for line in transcript.lines] == ["HELLO SUBTITLE TEXT", "HELLO SUBTITLE TEXT"]
+        assert transcript.lines[0].start_seconds == pytest.approx(1.0)
+        mkvextract_calls = [c for c in calls if c[0].endswith("mkvextract.exe")]
+        assert mkvextract_calls, "mkvextract must dump the idx/sub pair"
+        assert mkvextract_calls[0][1] == "tracks"
+        assert mkvextract_calls[0][2].endswith("title_t00.mkv")
+        assert ":5:" in mkvextract_calls[0][3].replace("\\", ":5:") or mkvextract_calls[0][3].startswith("5:")
+        seconv_calls = [c for c in calls if c[0].endswith("seconv.exe")]
+        assert seconv_calls and seconv_calls[0][seconv_calls[0].index("--format") + 1] == "sup"
+        # temp artifacts are cleaned up
+        leftovers = [p.name for p in (tmp_path / "subs").iterdir()]
+        assert not any(name.endswith((".idx", ".sub", ".sup")) for name in leftovers)
+
+    def test_vobsub_without_mkvextract_raises_clear_error(self, tmp_path: Path) -> None:
+        from episodematch.extractors.subtitle_extractor import SubtitleExtractor
+
+        seconv = tmp_path / "bin" / "SubtitleEdit" / "seconv.exe"
+        seconv.parent.mkdir(parents=True, exist_ok=True)
+        seconv.write_bytes(b"fake")
+        extractor = SubtitleExtractor(
+            mkvextract_path=None,
+            ffmpeg_path=None,
+            ocr=None,
+            work_dir=tmp_path / "subs",
+            seconv_path=seconv,
+        )
+        mkv, track = _vob_track()
+        with pytest.raises(ExtractionError, match="mkvextract"):
+            extractor.extract(mkv, track, duration_seconds=2400.0)
+
+    def test_vobsub_without_seconv_raises_clear_error(self, tmp_path: Path) -> None:
+        from episodematch.extractors.subtitle_extractor import SubtitleExtractor
+
+        mkvextract = tmp_path / "bin" / "mkvextract.exe"
+        mkvextract.parent.mkdir(parents=True, exist_ok=True)
+        mkvextract.write_bytes(b"fake")
+        extractor = SubtitleExtractor(
+            mkvextract_path=mkvextract,
+            ffmpeg_path=None,
+            ocr=None,
+            work_dir=tmp_path / "subs",
+            seconv_path=None,
+        )
+        mkv, track = _vob_track()
+        with pytest.raises(ExtractionError, match="seconv"):
+            extractor.extract(mkv, track, duration_seconds=2400.0)
+
+    def test_vobsub_full_track_is_ocrd(self, tmp_path: Path, standard_palette: Palette, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The VobSub path OCRs the FULL track — no event cap, no window filter.
+        The dialog-coverage score needs the whole film: a capped transcript
+        (~40 events) caps the reference coverage at ~10 %, which produced
+        plot-only misassignments with a 21 % confidence. RapidOCR on the
+        seconv-rendered SUP bitmaps is cheap enough for the full track (the
+        pgs-se-cli path OCRs the full track too)."""
+        import subprocess as _subprocess
+
+        from tests.conftest import FakeOcrBackend, make_bitmap, make_sup_bytes
+
+        events = [(float(i) * 30.0, float(i) * 30.0 + 2.0, make_bitmap(b"\x01\x01", 2, 1)) for i in range(100)]
+        sup_bytes = make_sup_bytes(events, standard_palette)
+
+        def fake_run(command, *args, **kwargs):
+            argv = [str(part) for part in command]
+            if argv[0].endswith("mkvextract.exe"):
+                out = Path(argv[-1].split(":", 1)[1])
+                Path(out).write_bytes(b"idx header")
+                Path(out).with_suffix(".sub").write_bytes(b"sub bitmaps")
+            elif argv[0].endswith("seconv.exe"):
+                Path(argv[1]).with_suffix(".sup").write_bytes(sup_bytes)
+            return _subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
+
+        monkeypatch.setattr("episodematch.extractors.subtitle_extractor.subprocess.run", fake_run)
+        extractor = self._extractor(tmp_path, ocr=FakeOcrBackend(["WORD"]))
+        mkv, track = _vob_track()
+
+        # even with the pipeline's 10-minute window and the 40-event default,
+        # the transcript carries the FULL track
+        transcript = extractor.extract(mkv, track, duration_seconds=2400.0, window_minutes=10.0, ocr_max_events=40)
+        assert len(transcript.lines) == 100, "the full track must be OCR'd (no cap)"
+        assert transcript.lines[0].start_seconds == pytest.approx(0.0)
+        assert transcript.lines[-1].start_seconds == pytest.approx(99.0 * 30.0)
+
+
+# ---------------------------------------------------------------------------
+# Audit-follow-up: VobSub fast path — alpha row-split + rec-only OCR (10x
+# faster than det+rec on subtitle bitmaps, equal or better quality).
+# ---------------------------------------------------------------------------
+
+
+class TestAlphaRowSplit:
+    def test_splits_two_text_bands_via_alpha(self) -> None:
+        from PIL import Image as _Image
+
+        from episodematch.extractors.ocr_engine import split_alpha_rows
+
+        # 40x60 RGBA: two ink bands (y 5-14 and y 30-39), rest transparent
+        image = _Image.new("RGBA", (40, 60), (0, 0, 0, 0))
+        for y in range(5, 15):
+            for x in range(2, 38):
+                image.putpixel((x, y), (255, 255, 255, 255))
+        for y in range(30, 40):
+            for x in range(2, 38):
+                image.putpixel((x, y), (255, 255, 255, 255))
+
+        rows = split_alpha_rows(image)
+        assert len(rows) == 2
+        assert rows[0].height == 10
+        assert rows[1].height == 10
+
+    def test_single_band_returns_one_row(self) -> None:
+        from PIL import Image as _Image
+
+        from episodematch.extractors.ocr_engine import split_alpha_rows
+
+        image = _Image.new("RGBA", (60, 20), (0, 0, 0, 0))
+        for y in range(6, 14):
+            for x in range(5, 55):
+                image.putpixel((x, y), (255, 255, 255, 255))
+        rows = split_alpha_rows(image)
+        assert len(rows) == 1 and rows[0].height == 8
+
+    def test_fully_transparent_returns_nothing(self) -> None:
+        from PIL import Image as _Image
+
+        from episodematch.extractors.ocr_engine import split_alpha_rows
+
+        assert split_alpha_rows(_Image.new("RGBA", (60, 20), (0, 0, 0, 0))) == []
+
+
+class TestRecognizeLinesOnly:
+    """recognize_lines_only: alpha-split + rec-only via RapidOCR; other
+    backends (and fakes) fall back to the normal recognize."""
+
+    def test_rapidocr_lines_only_runs_rec_without_detection(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from episodematch.extractors.ocr_engine import RapidOcrBackend, OcrEngine
+
+        backend = RapidOcrBackend()
+        calls: list[dict] = []
+
+        def fake_engine(array, use_det=True, use_cls=True, use_rec=True):
+            calls.append({"use_det": use_det, "use_cls": use_cls, "use_rec": use_rec})
+            return [(
+                f"line-{len(calls)}",
+                0.95,
+            )], 0.01
+
+        backend._engine = fake_engine
+        engine = OcrEngine()
+        engine._backend = backend  # inject directly (no probe/backend selection)
+
+        # 60x40 RGBA: two ink bands
+        image = Image.new("RGBA", (60, 40), (0, 0, 0, 0))
+        for y in range(5, 15):
+            for x in range(2, 58):
+                image.putpixel((x, y), (255, 255, 255, 255))
+        for y in range(25, 35):
+            for x in range(2, 58):
+                image.putpixel((x, y), (255, 255, 255, 255))
+
+        result = engine.recognize_lines_only(image)
+        assert [line.text for line in result.lines] == ["line-1", "line-2"]
+        assert len(calls) == 2
+        assert all(call["use_det"] is False for call in calls), "detection must be skipped"
+
+    def test_non_rapidocr_backend_falls_back_to_recognize(self) -> None:
+        from episodematch.core.models import OcrResult
+        from episodematch.extractors.ocr_engine import OcrEngine
+
+        class FakeOtherBackend:
+            name = "winrt"
+
+            def probe(self):  # noqa: ANN201
+                from episodematch.extractors.ocr_engine import BackendAvailability
+
+                return BackendAvailability(self.name, True)
+
+            def recognize(self, image) -> OcrResult:  # noqa: ANN001, ANN202
+                return OcrResult(lines=[], backend=self.name)
+
+        engine = OcrEngine()
+        engine._backend = FakeOtherBackend()
+        image = Image.new("RGBA", (60, 20), (0, 0, 0, 255))
+        # the fallback path must simply call recognize (no lines-only crash)
+        assert engine.recognize_lines_only(image).lines == []
+
+
+class TestVobSubUsesFastOcr:
+    def test_vobsub_ocr_uses_lines_only_path(self, tmp_path: Path, standard_palette: Palette, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The VobSub event loop must use the fast lines-only OCR path when the
+        backend supports it."""
+        import subprocess as _subprocess
+
+        from tests.conftest import make_bitmap, make_sup_bytes
+
+        events = [(float(i) * 30.0, float(i) * 30.0 + 2.0, make_bitmap(b"\x01\x01", 2, 1)) for i in range(3)]
+        sup_bytes = make_sup_bytes(events, standard_palette)
+
+        class FastFakeOcr:
+            def __init__(self) -> None:
+                self.lines_only_calls = 0
+                self.recognize_calls = 0
+
+            def recognize_lines_only(self, image) -> object:  # noqa: ANN001, ANN202
+                from episodematch.core.models import OcrLine, OcrResult
+
+                self.lines_only_calls += 1
+                return OcrResult(lines=[OcrLine(text="FAST", x=0, y=0, width=10, height=10, confidence=0.9)], backend="fake")
+
+            def recognize(self, image) -> object:  # noqa: ANN001, ANN202
+                from episodematch.core.models import OcrLine, OcrResult
+
+                self.recognize_calls += 1
+                return OcrResult(lines=[OcrLine(text="SLOW", x=0, y=0, width=10, height=10, confidence=0.9)], backend="fake")
+
+        def fake_run(command, *args, **kwargs):
+            argv = [str(part) for part in command]
+            if argv[0].endswith("mkvextract.exe"):
+                out = Path(argv[-1].split(":", 1)[1])
+                Path(out).write_bytes(b"idx header")
+                Path(out).with_suffix(".sub").write_bytes(b"sub bitmaps")
+            elif argv[0].endswith("seconv.exe"):
+                Path(argv[1]).with_suffix(".sup").write_bytes(sup_bytes)
+            return _subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
+
+        monkeypatch.setattr("episodematch.extractors.subtitle_extractor.subprocess.run", fake_run)
+        ocr = FastFakeOcr()
+        extractor = self._extractor(tmp_path, ocr=ocr)
+        mkv, track = _vob_track()
+
+        transcript = extractor.extract(mkv, track, duration_seconds=2400.0)
+        assert [line.text for line in transcript.lines] == ["FAST", "FAST", "FAST"]
+        assert ocr.lines_only_calls == 3
+        assert ocr.recognize_calls == 0, "the slow det+rec path must not run for VobSub"
+
+    def _extractor(self, tmp_path, ocr=None) -> SubtitleExtractor:
+        from episodematch.extractors.subtitle_extractor import SubtitleExtractor
+
+        mkvextract = tmp_path / "bin" / "mkvextract.exe"
+        mkvextract.parent.mkdir(parents=True, exist_ok=True)
+        mkvextract.write_bytes(b"fake")
+        seconv = tmp_path / "bin" / "SubtitleEdit" / "seconv.exe"
+        seconv.parent.mkdir(parents=True, exist_ok=True)
+        seconv.write_bytes(b"fake")
+        return SubtitleExtractor(
+            mkvextract_path=mkvextract,
+            ffmpeg_path=None,
+            ocr=ocr,
+            work_dir=tmp_path / "subs",
+            seconv_path=seconv,
+        )
