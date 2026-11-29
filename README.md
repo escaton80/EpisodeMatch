@@ -168,7 +168,7 @@ Two sources are built in and selectable in **Settings → Subtitle source**:
 | Source | Free tier | Recommendation |
 |---|---|---|
 | [OpenSubtitles](https://opensubtitles.com) | **5 downloads / 24 h** | Precise API — but the download cap makes it impractical for whole seasons |
-| [SubDL](https://subdl.com) | **2,000 requests + 300 downloads / day** | **Recommended** — serves ZIP archives with SRTs, extracted automatically; cached locally for 14 days |
+| [SubDL](https://subdl.com) | **2,000 requests + 50 downloads / day** | **Recommended** — serves ZIP archives with SRTs, extracted automatically; cached locally for 14 days, so rescans of the same season cost nothing |
 
 SubDL candidates are validated against the request (ISO language code, season, and the
 episode field or `episode_from`/`episode_end` range) — whole-season subtitle packs are
@@ -425,7 +425,7 @@ nummerierte die Playlists anders → **5/5 korrekt @ 80 %** über die eindeutige
    DVD-Schrift als seconv-eigene OCR-Engines.
 2. **Referenz in der richtigen Sprache:** Die Referenz wird **in der Sprache der
    extrahierten Spur** angefragt (`ger` → deutsche Referenz) — bei OpenSubtitles oder
-   **SubDL (empfohlen: 2.000 Requests + 300 Downloads/Tag statt 5/24h)**. Referenzen
+   **SubDL (empfohlen: 2.000 Requests + 50 Downloads/Tag statt 5/24h)**. Referenzen
    werden lokal gecacht (Rescans verbrauchen kein Kontingent). SubDL-Kandidaten werden
    gegen die Anfrage validiert (ISO-Sprachcode, Staffel, Episoden-Feld bzw.
    `episode_from`/`episode_end`-Bereich) — wenn keine Einzel-Episoden-SRT verfügbar
