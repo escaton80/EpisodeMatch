@@ -8,7 +8,10 @@ from __future__ import annotations
 
 from typing import Sequence
 
+import logging
+
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -17,6 +20,9 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+_FRAME_THUMBNAIL_WIDTH = 360
+logger = logging.getLogger(__name__)
 
 from episodematch.core.models import Evidence
 from episodematch.ui.theme import Icon, Palette
@@ -105,6 +111,31 @@ class EvidenceCard(QFrame):
         summary = SubtitleLabel(summary_text)
         summary.setStyleSheet(f"color: {Palette.TEXT_SECONDARY};")
         layout.addWidget(summary)
+
+        # Audit follow-up (user feedback): the evidence inspector shows the
+        # scanned title-card frame for every match — a card whose details
+        # carry an existing frame_path renders it as a preview thumbnail so
+        # "match at a timestamp with no text on screen" becomes
+        # self-diagnosable.
+        frame_path = (evidence.details or {}).get("frame_path")
+        if frame_path:
+            thumbnail = QLabel()
+            thumbnail.setObjectName("FrameThumbnail")
+            try:
+                pixmap = QPixmap(str(frame_path))
+                if not pixmap.isNull():
+                    thumbnail.setPixmap(
+                        pixmap.scaled(
+                            _FRAME_THUMBNAIL_WIDTH,
+                            10_000,
+                            Qt.AspectRatioMode.KeepAspectRatio,
+                            Qt.TransformationMode.SmoothTransformation,
+                        )
+                    )
+                    thumbnail.setStyleSheet("border: 1px solid #444; border-radius: 4px;")
+                    layout.addWidget(thumbnail)
+            except Exception as exc:  # noqa: BLE001 - a broken image must not break the card
+                logger.debug("Frame thumbnail could not be loaded (%s): %s", frame_path, exc)
 
         if evidence.details:
             detail_lines = []

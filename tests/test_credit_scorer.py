@@ -22,6 +22,7 @@ from episodematch.core.models import (
     TitleCardKind,
 )
 from episodematch.matcher.credit_scorer import (
+    credit_evidence,
     build_credit_idf,
     score_episode_credits,
 )
@@ -416,3 +417,28 @@ class TestSeriesLogoExactTitle:
         score = score_episode_credits([hit], self._episode(), series=self._series())
         assert score.title_ratio == 0.0
         assert score.score == 0.0
+
+
+class TestCreditEvidenceFramePath:
+    """Audit follow-up: the evidence inspector shows the scanned frame for
+    every credit/title match — the evidence must carry the frame path of the
+    hit it came from."""
+
+    def test_evidence_carries_frame_path(self) -> None:
+        from pathlib import Path
+
+        hit = _hit(timestamp_seconds=61.0, title_candidates=["PROTOTYPE"], frame_path=Path("D:/frames/title_t00_0248.png"))
+        episode = _episode(1, title="Prototype")
+        score = score_episode_credits([hit], episode)
+        evidence = credit_evidence([hit], score)
+        assert evidence, "a title match must produce evidence"
+        with_path = [e for e in evidence if e.details.get("frame_path")]
+        assert with_path, "evidence must carry the frame path of the source hit"
+        assert with_path[0].details["frame_path"] == str(Path("D:/frames/title_t00_0248.png"))
+
+    def test_evidence_without_frame_path_is_tolerated(self) -> None:
+        hit = _hit(timestamp_seconds=61.0, title_candidates=["PROTOTYPE"])
+        episode = _episode(1, title="Prototype")
+        score = score_episode_credits([hit], episode)
+        evidence = credit_evidence([hit], score)
+        assert all(e.details.get("frame_path") is None for e in evidence), "no path -> no frame reference"

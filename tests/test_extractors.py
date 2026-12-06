@@ -2039,3 +2039,69 @@ class TestVobSubUsesFastOcr:
             work_dir=tmp_path / "subs",
             seconv_path=seconv,
         )
+
+
+# ---------------------------------------------------------------------------
+# Audit follow-up (user feedback): the evidence inspector should show the
+# scanned frame for every title-card/credits hit — hit frames survive the
+# scan (frame_path set), non-hit frames are still deleted immediately.
+# ---------------------------------------------------------------------------
+
+
+class TestHitFrameRetention:
+    class TitleOcr:
+        name = "fake"
+
+        def probe(self):
+            from episodematch.extractors.ocr_engine import BackendAvailability
+
+            return BackendAvailability(self.name, True)
+
+        def recognize(self, image):
+            from episodematch.core.models import OcrLine, OcrResult
+
+            return OcrResult(
+                lines=[OcrLine(text="THE LONG NIGHT", x=0, y=0, width=200, height=48, confidence=0.95)],
+                backend=self.name,
+                language="en-US",
+            )
+
+    class EmptyOcr(TitleOcr):
+        def recognize(self, image):
+            from episodematch.core.models import OcrResult
+
+            return OcrResult(lines=[], backend=self.name, language="en-US")
+
+    def _scanner(self, tmp_path, ocr) -> FrameScanner:
+        from episodematch.extractors.frame_scanner import FrameScanner
+
+        return FrameScanner(
+            ffmpeg_path=tmp_path / "ffmpeg.exe",
+            ffprobe_path=tmp_path / "ffprobe.exe",
+            ocr=ocr,
+            work_dir=tmp_path / "frames",
+            keep_frames=False,  # the pipeline default — hit frames must survive anyway
+        )
+
+    def _frame(self, tmp_path: Path) -> Path:
+        from PIL import Image as PILImage
+
+        frame = tmp_path / "frames" / "f.png"
+        frame.parent.mkdir(parents=True, exist_ok=True)
+        PILImage.new("RGB", (64, 36), (5, 5, 5)).save(frame)
+        return frame
+
+    def test_hit_frame_is_kept_with_path(self, tmp_path: Path) -> None:
+        scanner = self._scanner(tmp_path, self.TitleOcr())
+        frame = self._frame(tmp_path)
+        hit = scanner.classify_frame(frame, 1.0)
+        assert hit is not None and hit.kind.value == "title_card"
+        assert hit.frame_path is not None, "hit frames must survive for the evidence inspector"
+        assert hit.frame_path.exists(), "the scanned frame must stay on disk"
+
+    def test_non_hit_frame_is_still_deleted(self, tmp_path: Path) -> None:
+        scanner = self._scanner(tmp_path, self.EmptyOcr())
+        frame = self._frame(tmp_path)
+        hit = scanner.classify_frame(frame, 1.0)
+        assert hit is None  # unknown, keep_unknown off
+        assert not frame.exists(), "non-hit frames must still be cleaned up"

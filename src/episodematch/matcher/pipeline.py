@@ -566,7 +566,26 @@ class Pipeline:
             for mkv, _candidate in probed:
                 self._report(report, mkv.file_name, "disc_db", "failed", str(exc))
             return
+        self._report_discdb_diagnosis(report, discs)
         self._apply_disc_matches(probed, report, discs, source="thediscdb", season=season)
+
+    def _report_discdb_diagnosis(self, report: ScanReport, discs: list[ParsedDisc]) -> None:
+        """Audit follow-up (user feedback): a disc JSON that loads but carries
+        no episode mappings must be diagnosed explicitly — silently matching
+        nothing made complete-series releases (reference files / unmapped
+        discs) indistinguishable from missing data."""
+        if not discs:
+            return
+        total_mappings = sum(len(disc.episodes()) for disc in discs)
+        if total_mappings == 0:
+            self._report(
+                report,
+                "*",
+                "disc_db",
+                "skipped",
+                f"DiscDB data found ({len(discs)} disc(s) loaded), but none contains "
+                "episode mappings for this release — matching via DiscDB is not possible",
+            )
 
     def _stage_disc_db_from_url(
         self,
@@ -599,6 +618,7 @@ class Pipeline:
             len(discs),
             meta["disc_slug"],
         )
+        self._report_discdb_diagnosis(report, discs)
         # With the disc pinned by URL, the MakeMKV title index in the file name
         # (…_t07.mkv) identifies the title near-conclusively.
         self._apply_disc_matches(probed, report, discs, source=url, index_weight=0.90, season=season, pinned=True)
@@ -1140,6 +1160,11 @@ class Pipeline:
                             "role": match.role,
                             "ratio": round(match.ratio, 1),
                             "timestamp_seconds": timestamp,
+                            # audit follow-up: the frame the OCR read (evidence
+                            # inspector thumbnail)
+                            "frame_path": (
+                                str(source_hit.frame_path) if source_hit and source_hit.frame_path else None
+                            ),
                         }
                     )
                     summary_parts.append(f"{match.ocr_name!r} at {mmss} ({match.ratio:.0f}%)")
@@ -1155,6 +1180,12 @@ class Pipeline:
                         details={
                             "matches": [m.credited_name for m in credit_score.matches],
                             "top": top_details,
+                            # v0.12.3 follow-up: the evidence card renders its
+                            # thumbnail from the TOP-LEVEL frame_path — nested
+                            # only under "top" the summary card showed no image
+                            "frame_path": (
+                                top_details[0]["frame_path"] if top_details else None
+                            ),
                         },
                         episode_hint=episode.episode,
                     )
@@ -1197,6 +1228,7 @@ class Pipeline:
                                         "cast_name": found[0],
                                         "ratio": round(found[1], 1),
                                         "timestamp_seconds": hit.timestamp_seconds,
+                                        "frame_path": (str(hit.frame_path) if hit.frame_path else None),
                                     },
                                 )
                             )

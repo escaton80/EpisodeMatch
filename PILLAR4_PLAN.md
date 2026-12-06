@@ -155,6 +155,9 @@ Schwelle) und wurde als unassigned gemeldet, obwohl der Beweis eindeutig ist.
 Säulen-Gewichte (`effective_min = min_confidence × min(1.0, weight_sum)`):
 - nur Pillar 4 aktiv (Gewicht 0.20) → Schwelle 0.11 → der 100%-Titel-Match wird
   zugeordnet, die angezeigte Confidence bleibt die ehrliche absolute Säulen-Score (0.35)
+  [v0.12.3-Update: die ANZEIGE ist inzwischen normalisiert — bei Single-Pillar-Evidence
+  wird die Confidence auf die aktive Säulen-Skala gehoben (0.35/0.35 = 100 %), damit ein
+  100%-Titel-Match nicht mehr als „unsicher" liest. Multi-Pillar bleibt absolut.]
 - alle Säulen aktiv (Gewichtssumme 1.40 ≥ 1.0) → Schwelle bleibt 0.55 — das
   Multi-Pillar-Verhalten ist unverändert
 - schwache Multi-Säulen-Kombinationen werden konsequent strenger bewertet

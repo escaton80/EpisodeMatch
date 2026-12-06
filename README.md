@@ -1,5 +1,5 @@
 🚨 **PLEASE READ BEFORE DOWNLOADING (Early Beta & Manage Your Expectations):**
-This is **v0.12.2 — an early, experimental beta**, and **I really don't want to overpromise here!** Please **only download this if you enjoy testing raw, early software and fully expect that things might fail or not work on your setup.**
+This is **v0.12.3 — an early, experimental beta**, and **I really don't want to overpromise here!** Please **only download this if you enjoy testing raw, early software and fully expect that things might fail or not work on your setup.**
 * **Your mileage WILL vary:** While I had successful test runs on my own discs, a lot of the matching logic (especially the subtitle comparison) is still heavily based on theory. Just because it worked on my test rips does **not** mean you will automatically get the same results on yours!
 * **USE AT YOUR OWN RISK — NO GUARANTEES:** Even though the renamer has an undo journal, **DO NOT run this on video files you don't have a backup of** (or can't easily re-rip). Always test on a backup copy first! I take zero responsibility for mangled filenames or broken MKV headers.
 
@@ -21,7 +21,7 @@ then renames the files into Plex/Jellyfin/Emby layout (with an undo journal), wr
 episode titles into the MKV header, and optionally cleans tracks or queues the results
 for AV1 encoding.
 
-> **Status: early public beta (v0.12.2).** The **Disc DB**, **Subtitles** and
+> **Status: early public beta (v0.12.3).** The **Disc DB**, **Subtitles** and
 > **Title-card OCR** pillars are ready for testing and are what the tool is built around
 > (the OCR pillar assigns **70–90 % of episodes** when the show displays its episode
 > titles on screen).
@@ -254,7 +254,9 @@ season guide.
   "PICARDO") confirms the series choice as evidence, without contributing episode
   score.
 - Every hit becomes timestamped evidence (`Title card 'PROTOTYPE' matches episode
-  title (100 %)`), so every assignment stays auditable in the evidence inspector.
+  title (100 %)`) — and the evidence inspector shows the scanned frame itself as a
+  preview image, so every assignment stays auditable down to what the OCR actually
+  saw.
 
 ## Step-by-step usage
 
@@ -323,7 +325,7 @@ machine, keeping the archives GPL-clean).
 
 ## Status: what's ready and what's not
 
-This is the **early public beta (v0.12.2)**. Pillars 1, 2 and 4 are ready for testing and
+This is the **early public beta (v0.12.3)**. Pillars 1, 2 and 4 are ready for testing and
 were validated against real rips (DVD test sets: **9/11 files assigned from title cards
 alone** — no DiscDB entry, no subtitle references — plus stylized title fonts calibrated).
 For shows that display their episode titles, the title-card pillar assigns
@@ -368,7 +370,7 @@ Begründung — und benennt sie anschließend Plex/Jellyfin/Emby-gerecht um (mit
 Undo-Journal), schreibt den Episodentitel per `mkvpropedit` in den MKV-Header und kann
 optional Spuren bereinigen oder für AV1-Encoding in eine Warteschlange stellen.
 
-> **Status: frühe öffentliche Beta (v0.12.2).** Die Säulen **Disc DB**, **Subtitles** und
+> **Status: frühe öffentliche Beta (v0.12.3).** Die Säulen **Disc DB**, **Subtitles** und
 > **Title-card OCR** sind bereit für Tests — die OCR-Säule ordnet **70–90 % der Folgen**
 > zu, wenn die Serie ihre Episodentitel einblendet. Alles andere (Audio/Whisper, LLM arbiter, die
 > Seiten Visual Verify und Post-Processing) ist **bewusst noch nicht fertig** und ist im
@@ -461,7 +463,8 @@ deutlich besser) mit Graustufen-Retry bei leeren Frames; Titel-Abgleich mit vier
 aus echten Discs (Serienlogo-Filter, Teaser-Card-Filter im Abspann, Kurz-Titel-Schutz,
 OCR-Abstands-Normalisierung); Credit-Namen mit Staffel-IDF (in vielen Folgen
 Genannte verblassen); Serien-Cast-Hinweise als Evidence ohne Episoden-Score. Jeder
-Treffer wird mit Timestamp als Evidence protokolliert.
+Treffer wird mit Timestamp als Evidence protokolliert — und der Evidence Inspector
+zeigt das gescannte Frame als Vorschaubild mit an.
 
 ## Schritt für Schritt (GUI)
 

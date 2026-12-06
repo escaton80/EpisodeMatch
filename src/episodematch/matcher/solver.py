@@ -273,6 +273,20 @@ def solve_assignment(
             if row in range_spans and episode == range_spans[row][0]
             else None
         )
+        # User feedback (v0.12.3): when only ONE pillar produced evidence for
+        # this episode, the displayed confidence is normalized to that
+        # pillar's scale — a lone pillar hitting its full weight (0.35 title
+        # x 100% ratio) is as confident as that pillar can possibly attest;
+        # showing 35% read as "unsure" despite a conclusive match.
+        # Multi-pillar evidence keeps the absolute summed scale.
+        episode_pillars = [
+            pillar
+            for pillar, per_episode in candidate.pillar_episode_scores.items()
+            if per_episode.get(episode, 0.0) > 0.0
+        ]
+        confidence = score
+        if weight_sum is not None and weight_sum > 0 and len(episode_pillars) == 1:
+            confidence = min(max_confidence, score / weight_sum)
         entries_by_row[row] = (
                 AssignmentEntry(
                     file_path=candidate.file_path,
@@ -280,7 +294,7 @@ def solve_assignment(
                     episode=episode,
                     episode_end=episode_end,
                     episode_title=episode_titles.get(episode),
-                confidence=max(0.0, min(max_confidence, score)),
+                confidence=max(0.0, min(max_confidence, confidence)),
                 methods=sorted({evidence.pillar.value for evidence in candidate.evidence}),
                 reasoning=[evidence.summary for evidence in evidence_sorted[:8] if evidence.summary],
                 evidence=list(candidate.evidence),

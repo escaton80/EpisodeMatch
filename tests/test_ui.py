@@ -784,3 +784,46 @@ class TestSettingsSavePreservesHiddenFields:
         assert ui_context.config.matching.auto_accept_confidence == pytest.approx(0.75)
         assert ui_context.config.matching.min_assignment_confidence == pytest.approx(0.82)
         assert ui_context.config.matching.credit_weight_title == pytest.approx(0.9)
+
+
+# ---------------------------------------------------------------------------
+# Audit follow-up (user feedback): the evidence inspector shows the scanned
+# title-card frame for every match — the evidence card renders a thumbnail
+# from details["frame_path"] when the file exists.
+# ---------------------------------------------------------------------------
+
+
+def _evidence_with_frame(tmp_path: Path, *, write_file: bool = True) -> Evidence:
+    from PIL import Image as PILImage
+
+    frame_path = tmp_path / "frames" / "title_t00_0248.png"
+    if write_file:
+        frame_path.parent.mkdir(parents=True, exist_ok=True)
+        PILImage.new("RGB", (200, 40), (20, 20, 20)).save(frame_path)
+    evidence = make_evidence(score=0.93, kind="credits_summary", pillar=Pillar.VISUAL)
+    evidence.details["frame_path"] = str(frame_path) if write_file else str(tmp_path / "frames" / "missing.png")
+    return evidence
+
+
+class TestEvidenceFrameThumbnail:
+    def test_card_shows_frame_thumbnail(self, qapp: QApplication, tmp_path: Path) -> None:
+        from PySide6.QtWidgets import QLabel
+
+        evidence = _evidence_with_frame(tmp_path)
+        card = EvidenceCard(evidence)
+        thumbnails = [child for child in card.findChildren(QLabel) if child.objectName() == "FrameThumbnail"]
+        assert thumbnails, "the thumbnail label must exist when a frame path is present"
+        assert thumbnails[0].pixmap() is not None and not thumbnails[0].pixmap().isNull()
+
+    def test_card_without_frame_path_has_no_thumbnail(self, qapp: QApplication) -> None:
+        from PySide6.QtWidgets import QLabel
+
+        card = EvidenceCard(make_evidence())
+        thumbnails = [child for child in card.findChildren(QLabel) if child.objectName() == "FrameThumbnail"]
+        assert thumbnails == []
+
+    def test_card_with_missing_frame_file_does_not_crash(self, qapp: QApplication, tmp_path: Path) -> None:
+        evidence = _evidence_with_frame(tmp_path, write_file=False)
+        card = EvidenceCard(evidence)
+        thumbnails = [child for child in card.findChildren(QLabel) if child.objectName() == "FrameThumbnail"]
+        assert thumbnails == [], "a missing frame file must render nothing"

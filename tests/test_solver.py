@@ -382,3 +382,39 @@ class TestSolverRangeCoupling:
         assert entries["b.mkv"].episode == 1
         assert entries["range.mkv"].episode == 3
         assert entries["range.mkv"].episode_end is None
+
+
+class TestSinglePillarConfidenceNormalization:
+    """User feedback (v0.12.3): when only ONE pillar produced evidence and it
+    hits its full weight, the displayed confidence must read 100% — not the
+    absolute 35% pillar score, which reads as 'unsure' despite a conclusive
+    match. Multi-pillar evidence keeps the absolute summed scale."""
+
+    def test_full_weight_single_pillar_displays_100(self) -> None:
+        from episodematch.matcher.solver import solve_assignment
+
+        c = candidate("a.mkv", {13: 0.35})
+        solved = solve_assignment([c], [13], season=2, min_confidence=0.2, weight_sum=0.35)
+        assert solved.entries[0].confidence == pytest.approx(1.0)
+
+    def test_partial_ratio_scales_proportionally(self) -> None:
+        # 50% ratio title match: 0.35 * 0.5 = 0.175 absolute -> 0.175/0.35 = 50%
+        c = candidate("a.mkv", {13: 0.175})
+        solved = solve_assignment([c], [13], season=2, min_confidence=0.2, weight_sum=0.35)
+        assert solved.entries[0].confidence == pytest.approx(0.5)
+
+    def test_multi_pillar_keeps_absolute_scale(self) -> None:
+        from episodematch.matcher.solver import solve_assignment
+
+        c = candidate("a.mkv", {13: 0.35})
+        c.add_evidence(
+            Evidence(pillar=Pillar.SUBTITLE, kind="dialog", score=0.2, summary="dialog", episode_hint=13)
+        )
+        # combined 0.55 across two pillars — absolute summed scale stays
+        solved = solve_assignment([c], [13], season=2, min_confidence=0.2, weight_sum=0.55)
+        assert solved.entries[0].confidence == pytest.approx(0.55)
+
+    def test_without_weight_sum_behaviour_unchanged(self) -> None:
+        c = candidate("a.mkv", {13: 0.35})
+        solved = solve_assignment([c], [13], season=2, min_confidence=0.2)
+        assert solved.entries[0].confidence == pytest.approx(0.35)

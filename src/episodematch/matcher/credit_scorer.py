@@ -264,6 +264,9 @@ def credit_evidence(hits: list[TitleCardHit], score: CreditScore) -> list[Eviden
                     "ocr_name": match.ocr_name,
                     "credited_name": match.credited_name,
                     "ratio": match.ratio,
+                    # audit follow-up: the evidence inspector shows the scanned
+                    # frame — carry the path of the hit this match came from
+                    "frame_path": (str(hit.frame_path) if hit and hit.frame_path else None),
                 },
                 timestamp_seconds=hit.timestamp_seconds if hit else None,
             )

@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 
+import httpx
+
 import pytest
 
 from episodematch.core.exceptions import ProviderError
 from episodematch.core.models import DiscFingerprint
 from episodematch.providers.thediscdb import (
     LocalDiscDbImporter,
+    TheDiscDbClient,
     normalize_slug,
     parse_disc_url,
     resolve_discs_from_url,
@@ -361,7 +364,7 @@ class TestSeasonMismatchGuard:
 
     def test_disc_evidence_for_other_season_is_ignored(self, tmp_path, config):
         from episodematch.matcher.pipeline import Pipeline, ScanOptions
-        from episodematch.providers.thediscdb import LocalDiscDbImporter
+        from episodematch.providers.thediscdb import LocalDiscDbImporter, TheDiscDbClient
         from tests.test_pipeline import FakeFfprobe, FakeTmdb, make_guide
 
         release_dir = tmp_path / "discdb" / "data" / "series" / "Test Show (2020)" / "season-2"
@@ -635,3 +638,99 @@ class TestTypeOverridesDuration:
         assert matches, "the Extra itself still matches by duration"
         assert matches[0].episode is None
         assert all(m.episode != 5 for m in matches if m.episode is not None)
+
+
+# ---------------------------------------------------------------------------
+# Audit follow-up (user feedback): complete-series releases carry discNN.ref
+# files (pointers to identical discs in other releases) — they must resolve,
+# and unmapped disc JSONs must be diagnosed instead of silently matching
+# nothing.
+# ---------------------------------------------------------------------------
+
+
+def _disc_json_payload(source_file: str, duration: str, *, with_episode: bool = True) -> dict:
+    """A TheDiscDb disc JSON in the repo's PascalCase shape."""
+    item = {"Type": "Extra"} if not with_episode else {"Title": "Pilot", "Type": "Episode", "Season": "2", "Episode": "1"}
+    return {
+        "Index": 1,
+        "Slug": "blu-ray",
+        "Name": "Test Series Complete Disc",
+        "Format": "Blu-Ray",
+        "ContentHash": "H1",
+        "GlobalDiscId": "G1",
+        "Titles": [
+            {
+                "Index": 0,
+                "SourceFile": source_file,
+                "SegmentMap": "1-11",
+                "Duration": duration,
+                "Size": 2_028_000_000,
+                "Item": item,
+            }
+        ],
+    }
+
+
+class TestDiscRefResolution:
+    """Complete-series releases reference identical discs in other releases
+    via discNN.ref files ({"releasePath": ..., "disc": ...}). The client must
+    resolve them (depth-capped, cycle-guarded) instead of silently ignoring
+    the release."""
+
+    def _client(self, handler) -> TheDiscDbClient:
+        transport = httpx.MockTransport(handler)
+        return TheDiscDbClient(None, client=httpx.Client(transport=transport))
+
+    def _ref_payload(self, release_path: str, disc: str) -> dict:
+        return {"releasePath": release_path, "disc": disc}
+
+    def test_ref_file_resolves_referenced_disc(self) -> None:
+        from episodematch.core.database import CacheDatabase
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = httpx.URL(request.url).path
+            if "contents/data/series/Test Series (1966)/2016-complete" in path:
+                return httpx.Response(200, json=[{"name": "disc01.ref", "type": "file"}])
+            if path.endswith("/2016-complete/disc01.ref"):
+                return httpx.Response(200, json=self._ref_payload("series/Test Series (1966)/2009-season-1", "disc01"))
+            if path.endswith("/2009-season-1/disc01.json"):
+                return httpx.Response(200, json=_disc_json_payload("00800.mpls", "0:42:30"))
+            return httpx.Response(404)
+
+        client = self._client(handler)
+        discs = client.load_release_discs("Test Series (1966)", "2016-complete")
+        assert len(discs) == 1, "the referenced disc must be loaded"
+        assert len(discs[0].titles) == 1
+        assert discs[0].titles[0].make_mkv_index == 0
+        assert discs[0].titles[0].episode == 1, "episode mapping comes from the referenced JSON"
+
+    def test_ref_with_missing_target_is_skipped(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = httpx.URL(request.url).path
+            if "contents/" in path:
+                return httpx.Response(200, json=[{"name": "disc01.ref", "type": "file"}])
+            if path.endswith(".ref"):
+                return httpx.Response(200, json=self._ref_payload("series/Test Series (1966)/2009-season-1", "disc01"))
+            return httpx.Response(404)  # referenced disc01.json does not exist
+
+        client = self._client(handler)
+        assert client.load_release_discs("Test Series (1966)", "2016-complete") == []
+
+    def test_ref_cycle_is_guarded(self) -> None:
+        """A ref whose target is itself a reference (pointing back) must
+        terminate via the depth cap — no endless fetch loop."""
+        fetches: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = httpx.URL(request.url).path
+            fetches.append(path)
+            if "contents/" in path:
+                return httpx.Response(200, json=[{"name": "disc01.ref", "type": "file"}])
+            if path.endswith(".ref"):
+                return httpx.Response(200, json=self._ref_payload("series/Test Series (1966)/2016-complete", "disc01"))
+            return httpx.Response(404)
+
+        client = self._client(handler)
+        assert client.load_release_discs("Test Series (1966)", "2016-complete") == []
+        ref_fetches = [f for f in fetches if f.endswith(".ref")]
+        assert len(ref_fetches) <= 3, "the depth cap must stop the cycle"

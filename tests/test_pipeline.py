@@ -169,6 +169,65 @@ class TestPipelineFastPath:
         discdb_reports = [r for r in report.pillar_reports if r.pillar == "disc_db"]
         assert all(r.status == "ok" for r in discdb_reports)
 
+    def test_disc_json_without_episode_mappings_reports_diagnosis(
+        self,
+        config: AppConfig,
+        tmp_path: Path,
+        rip_folder: Path,
+    ) -> None:
+        """Audit follow-up (user feedback): a DiscDB disc JSON that loads but
+        carries NO episode mappings must report the diagnosis explicitly —
+        silently matching nothing made complete-series releases
+        (reference files / unmapped discs) indistinguishable from missing data."""
+        import json as _json
+
+        root = tmp_path / "discdb"
+        release_a = root / "data" / "series" / "Test Show (2020)" / "complete-series"
+        release_b = root / "data" / "series" / "Test Show (2020)" / "season-1"
+        release_a.mkdir(parents=True)
+        release_b.mkdir(parents=True)
+        # complete-series disc is a REFERENCE to the season release's disc
+        (release_a / "disc01.ref").write_text(
+            _json.dumps({"releasePath": "series/Test Show (2020)/season-1", "disc": "disc01"}),
+            encoding="utf-8",
+        )
+        # the referenced disc loads fine but carries NO episode mappings
+        (release_b / "disc01.json").write_text(
+            _json.dumps(
+                {
+                    "Index": 1,
+                    "Slug": "blu-ray",
+                    "Name": "Test Show Complete Disc",
+                    "Format": "Blu-Ray",
+                    "ContentHash": "H",
+                    "GlobalDiscId": "G",
+                    "Titles": [
+                        {
+                            "Index": 0,
+                            "SourceFile": "00800.mpls",
+                            "SegmentMap": "1-11",
+                            "Duration": "0:42:30",
+                            "Size": 2_028_000_000,
+                            "Item": {"Type": "Extra"},
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        mkv1 = make_mkv("title_t00.mkv", mpls="00800.mpls", duration=42 * 60 + 30, size=2_028_000_000)
+        mkv2 = make_mkv("title_t01.mkv", mpls="00801.mpls", duration=41 * 60 + 55, size=2_011_000_000)
+        pipeline = build_pipeline(
+            config,
+            ffprobe=FakeFfprobe({"title_t00.mkv": mkv1, "title_t01.mkv": mkv2}),
+            disc_db_client=LocalDiscDbImporter(root),
+            tmdb=FakeTmdb(make_guide()),
+        )
+        report = pipeline.scan_folder(rip_folder, series="Test Show", season=1, options=ScanOptions(depth="fast"))
+        diagnosis = [r for r in report.pillar_reports if r.pillar == "disc_db" and "episode mappings" in r.detail]
+        assert diagnosis, "the missing-episode-mappings diagnosis must be reported explicitly"
+        assert diagnosis[0].detail.startswith("DiscDB data found"), diagnosis[0].detail
+
     def test_probe_failures_are_reported_not_fatal(
         self,
         config: AppConfig,
@@ -995,9 +1054,66 @@ class TestVisualOnlyDvdScan:
         entry = report.assignment.entries[0]
         assert entry.episode == 13
         assert entry.episode_title == "Prototype"
-        # honest absolute score (0.35 title weight) — the assignment decision
-        # used the scaled threshold (only the visual pillar is active)
-        assert entry.confidence == pytest.approx(0.35)
+        # v0.12.3: single-pillar confidence is normalized to the active pillar
+        # scale — a 100% title match (full 0.35 weight) displays as 100%
+        assert entry.confidence == pytest.approx(1.0)
+
+    def test_evidence_carries_frame_path(self, config: AppConfig, tmp_path: Path) -> None:
+        """Audit follow-up: the evidence inspector shows the scanned frame —
+        the evidence must carry the frame path of the source hit."""
+        from PIL import Image as PILImage
+
+        from episodematch.core.models import TitleCardHit, TitleCardKind
+
+        (tmp_path / "dvd_rip.mkv").write_bytes(b"x")
+        mkv = MkvFile(path=tmp_path / "dvd_rip.mkv", size_bytes=1, duration_seconds=2641.0)
+        frame_path = tmp_path / "frames" / "title_t00_0248.png"
+        frame_path.parent.mkdir(parents=True, exist_ok=True)
+        PILImage.new("RGB", (64, 36), (5, 5, 5)).save(frame_path)
+        hits = [
+            TitleCardHit(
+                timestamp_seconds=248.0,
+                kind=TitleCardKind.TITLE_CARD,
+                raw_lines=["PROTOTYPE"],
+                title_candidates=["PROTOTYPE"],
+                ocr_confidence=0.99,
+                frame_path=frame_path,
+            )
+        ]
+
+        class FakeVisual:
+            def scan(self, mkv_path, *, duration_seconds=None, max_frames=None, chapter_marks=None):  # noqa: ANN001, ANN202
+                return hits
+
+        guide = SeasonGuide(
+            series=SeriesInfo(name="Star Trek: Voyager", tmdb_id=46533, imdb_id="tt2149175", first_air_year=1995),
+            season=2,
+            episodes=[EpisodeInfo(season=2, episode=13, title="Prototype", plot="The Doctor builds a robot prototype")],
+        )
+        (tmp_path / "empty-discdb" / "data" / "series").mkdir(parents=True)
+        pipeline = build_pipeline(
+            config,
+            ffprobe=FakeFfprobe({"dvd_rip.mkv": mkv}),
+            disc_db_client=LocalDiscDbImporter(tmp_path / "empty-discdb"),
+            tmdb=FakeTmdb(guide),
+            frame_scanner=FakeVisual(),
+        )
+        report = pipeline.scan_folder(
+            tmp_path,
+            series="Star Trek: Voyager",
+            season=2,
+            options=ScanOptions(depth="deep", use_disc_db=False, use_subtitles=False, use_audio=False, use_llm=False),
+        )
+        summaries = [e for e in report.candidates[0].evidence if e.kind == "credits_summary"]
+        assert summaries, "the credits summary evidence must exist"
+        top = summaries[0].details.get("top") or []
+        assert top and top[0].get("frame_path") == str(frame_path), "the summary must carry the frame path"
+        # v0.12.3 follow-up: the summary card renders its thumbnail from the
+        # TOP-LEVEL frame_path — nested only under details["top"] the middle
+        # evidence card showed no image
+        assert summaries[0].details.get("frame_path") == str(frame_path), (
+            "the summary details must expose frame_path on the top level for the evidence card"
+        )
 
     def test_enabled_but_empty_pillars_do_not_raise_threshold(
         self, config: AppConfig, tmp_path: Path
@@ -1072,7 +1188,8 @@ class TestVisualOnlyDvdScan:
         )
         entry = report.assignment.entries[0]
         assert entry.episode == 13
-        assert entry.confidence == pytest.approx(0.35)
+        # v0.12.3: single-pillar confidence normalized to the active pillar scale
+        assert entry.confidence == pytest.approx(1.0)
 
 
 class TestAllConclusiveGuard:

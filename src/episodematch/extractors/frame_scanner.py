@@ -647,10 +647,11 @@ class FrameScanner:
             guest_stars=extraction.guest_stars,
             title_candidates=extraction.title_candidates[:5],
             ocr_confidence=(sum(confidences) / len(confidences)) if confidences else None,
-            frame_path=frame_path if keep else None,
+            # Audit follow-up (user feedback): hit frames survive the scan so
+            # the evidence inspector can show what the OCR actually read —
+            # non-hit frames are still cleaned up immediately.
+            frame_path=frame_path,
         )
-        if not keep:
-            frame_path.unlink(missing_ok=True)
         return hit
 
     # -- helpers ----------------------------------------------------------------

@@ -514,11 +514,16 @@ class TheDiscDbClient:
     def load_release_discs(self, series_folder: str, release_folder: str, *, refresh: bool = False) -> list[ParsedDisc]:
         """Load every discNN.json of one release folder."""
         listing_key = f"thediscdb:files:{series_folder}/{release_folder}"
+        ref_key = f"{listing_key}:refs"
         file_names: list[str] | None = None
+        ref_names: list[str] | None = None
         if self._cache is not None and not refresh:
             cached = self._cache.get_json(listing_key)
             if cached is not None:
                 file_names = [str(item) for item in cached]
+            cached_refs = self._cache.get_json(ref_key)
+            if cached_refs is not None:
+                ref_names = [str(item) for item in cached_refs]
         if file_names is None:
             encoded = _url_encode_path(f"data/series/{series_folder}/{release_folder}")
             try:
@@ -529,13 +534,20 @@ class TheDiscDbClient:
                     f"Cannot list release {release_folder!r} of {series_folder!r}: {exc}",
                     provider="thediscdb",
                 ) from exc
+            entries = self._expect_json_list(response, what=f"release {release_folder!r} of {series_folder!r}")
             file_names = [
                 str(item["name"])
-                for item in self._expect_json_list(response, what=f"release {release_folder!r} of {series_folder!r}")
+                for item in entries
                 if str(item.get("name", "")).startswith("disc") and str(item.get("name", "")).endswith(".json")
+            ]
+            ref_names = [
+                str(item["name"])
+                for item in entries
+                if str(item.get("name", "")).startswith("disc") and str(item.get("name", "")).endswith(".ref")
             ]
             if self._cache is not None:
                 self._cache.put_json(listing_key, file_names, ttl_seconds=_SERIES_LISTING_TTL)
+                self._cache.put_json(ref_key, ref_names, ttl_seconds=_SERIES_LISTING_TTL)
 
         discs: list[ParsedDisc] = []
         for file_name in sorted(file_names):
@@ -551,7 +563,80 @@ class TheDiscDbClient:
                     source=f"{GITHUB_RAW_BASE}/data/series/{series_folder}/{release_folder}/{file_name}",
                 )
             )
+        # resolve reference files (complete-series releases): the pointer names
+        # an identical disc in another release — load that disc's JSON
+        for ref_name in sorted(ref_names):
+            resolved = self._resolve_disc_ref(series_folder, release_folder, ref_name, refresh=refresh)
+            if resolved is None:
+                continue
+            payload, source_release = resolved
+            discs.append(
+                parse_disc_json(
+                    payload,
+                    series_title=series_folder,
+                    release_title=release_folder,
+                    source=f"{GITHUB_RAW_BASE}/data/{source_release} (referenced by {release_folder}/{ref_name})",
+                )
+            )
         return discs
+
+    def _resolve_disc_ref(
+        self,
+        series_folder: str,
+        release_folder: str,
+        ref_name: str,
+        *,
+        refresh: bool,
+        depth: int = 2,
+    ) -> tuple[dict, str] | None:
+        """Resolve a ``discNN.ref`` pointer to the referenced disc JSON.
+
+        The pointer carries ``{"releasePath": "series/<series>/<release>",
+        "disc": "discNN"}``. The target may itself be a reference file — the
+        chain is depth-capped (2 levels) so cycles terminate gracefully;
+        unresolvable references are skipped (return None), never fatal.
+        """
+        if depth <= 0:
+            logger.warning(
+                "TheDiscDb disc reference chain too deep (%s/%s/%s) — skipping",
+                series_folder,
+                release_folder,
+                ref_name,
+            )
+            return None
+        ref_cache_key = f"thediscdb:disc:{series_folder}/{release_folder}/{ref_name}"
+        if self._cache is not None and not refresh:
+            cached = self._cache.get_json(ref_cache_key)
+            if isinstance(cached, dict) and isinstance(cached.get("payload"), dict) and cached.get("source_release"):
+                return cached["payload"], str(cached["source_release"])
+        ref_url = f"{GITHUB_RAW_BASE}/data/series/{_url_encode_path(series_folder)}/{_url_encode_path(release_folder)}/{ref_name}"
+        try:
+            response = self.client.get(ref_url)
+            response.raise_for_status()
+        except httpx.HTTPError as exc:
+            logger.warning("Cannot fetch disc reference %s: %s", ref_name, exc)
+            return None
+        try:
+            ref = json.loads(response.text)
+        except json.JSONDecodeError as exc:
+            logger.warning("Disc reference %s is not valid JSON: %s", ref_name, exc)
+            return None
+        release_path = str(ref.get("releasePath") or "").strip("/")
+        disc_name = str(ref.get("disc") or "")
+        if not release_path or not disc_name:
+            logger.warning("Disc reference %s is missing releasePath/disc — skipping", ref_name)
+            return None
+        parts = release_path.split("/")
+        if len(parts) < 3:
+            logger.warning("Disc reference %s has an unexpected releasePath %r — skipping", ref_name, release_path)
+            return None
+        payload = self._fetch_disc_json(parts[1], parts[2], f"{disc_name}.json", refresh=refresh)
+        if payload is None:
+            return None
+        source_release = f"{parts[1]}/{parts[2]}"
+        if self._cache is not None:
+            self._cache.put_json(ref_cache_key, {"payload": payload, "source_release": source_release}, ttl_seconds=_DISC_TTL)
+        return payload, source_release
 
     def _fetch_disc_json(self, series_folder: str, release_folder: str, file_name: str, *, refresh: bool) -> dict | None:
         cache_key = f"thediscdb:disc:{series_folder}/{release_folder}/{file_name}"
@@ -599,6 +684,33 @@ class LocalDiscDbImporter:
             raise ProviderError(f"Series folder not found: {series_dir}", provider="thediscdb")
         return sorted(p.name for p in series_dir.iterdir() if p.is_dir())
 
+    def _resolve_local_disc_ref(self, ref_file: Path, depth: int = 2) -> dict | None:
+        """Resolve a local discNN.ref pointer to the referenced disc payload
+        (depth-capped; unresolvable references are skipped gracefully)."""
+        if depth <= 0:
+            logger.warning("TheDiscDb disc reference chain too deep (%s) — skipping", ref_file)
+            return None
+        try:
+            ref = json.loads(ref_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("Cannot read disc reference %s: %s", ref_file, exc)
+            return None
+        release_path = str(ref.get("releasePath") or "").strip("/")
+        disc_name = str(ref.get("disc") or "")
+        if not release_path or not disc_name:
+            logger.warning("Disc reference %s is missing releasePath/disc — skipping", ref_file.name)
+            return None
+        target = self._root / "data" / release_path / f"{disc_name}.json"
+        try:
+            payload = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("Cannot resolve disc reference %s -> %s: %s", ref_file.name, target, exc)
+            return None
+        # the target may itself be a reference file — one more level (depth cap)
+        if not (payload.get("Titles") or payload.get("titles")) and payload.get("releasePath") and payload.get("disc"):
+            return self._resolve_local_disc_ref(target.with_suffix(".ref"), depth=depth - 1)
+        return payload
+
     def load_release_discs(self, series_folder: str, release_folder: str) -> list[ParsedDisc]:
         release_dir = self._root / "data" / "series" / series_folder / release_folder
         if not release_dir.is_dir():
@@ -616,6 +728,20 @@ class LocalDiscDbImporter:
                     series_title=series_folder,
                     release_title=release_folder,
                     source=str(disc_file),
+                )
+            )
+        # complete-series releases: resolve discNN.ref pointers to the
+        # referenced release discs (audit follow-up, user feedback)
+        for ref_file in sorted(release_dir.glob("disc*.ref")):
+            payload = self._resolve_local_disc_ref(ref_file)
+            if payload is None:
+                continue
+            discs.append(
+                parse_disc_json(
+                    payload,
+                    series_title=series_folder,
+                    release_title=release_folder,
+                    source=str(ref_file) + " (resolved)",
                 )
             )
         return discs
