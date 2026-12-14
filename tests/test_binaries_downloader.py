@@ -1066,3 +1066,31 @@ class TestConfigStoreDataDirOverride:
         monkeypatch.setenv("EPISODEMATCH_DATA_DIR", str(tmp_path / "moved-data"))
         store = ConfigStore()
         assert store.path == tmp_path / "moved-data" / "config.json"
+
+
+class TestOcrBackendCliFlag:
+    """User feedback: the CLI mirrors the workspace engine switch."""
+
+    def test_match_parses_ocr_backend_into_scan_options(
+        self, tmp_path: Path, config: AppConfig, capsys: pytest.CaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        folder = tmp_path / "rips"
+        folder.mkdir()
+        for name in ("title_t00.mkv", "title_t01.mkv"):
+            (folder / name).write_bytes(b"x" * 64)
+        captured: dict = {}
+
+        class CapturePipeline:
+            def __init__(self, config, *, database=None, progress=None) -> None:  # noqa: ANN001, ANN003
+                pass
+
+            def scan_folder(self, folder_arg, *, series, season, options):  # noqa: ANN001, ANN002, ANN003
+                captured["options"] = options
+                return _fixed_match_report(Path(folder_arg))
+
+        monkeypatch.setattr("episodematch.main.ConfigStore.load", lambda self: config)
+        monkeypatch.setattr("episodematch.main.Pipeline", CapturePipeline)
+        from episodematch.main import main
+
+        assert main(["match", str(folder), "--series", "Test Show", "--season", "1", "--json", "--ocr-backend", "winrt"]) in (0, 2)
+        assert captured["options"].ocr_backend == "winrt"

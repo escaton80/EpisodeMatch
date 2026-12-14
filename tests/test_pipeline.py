@@ -1256,3 +1256,340 @@ class TestBestTranscriptEmptyPreferred:
     def test_all_empty_returns_none(self) -> None:
         ger_empty = Transcript(source="srt", language="ger", lines=[])
         assert Pipeline._best_transcript([ger_empty], ["ger"]) is None
+
+
+# ---------------------------------------------------------------------------
+# User feedback (v0.12.4): disc-constrained scanning — when the rip provably
+# is ONE disc (layout gate >= 0.8), all pillars and the solver are limited to
+# that disc's episodes. Falls back to the season scan when no single disc is
+# identified.
+# ---------------------------------------------------------------------------
+
+
+class TestDiscConstrainedScan:
+    @staticmethod
+    def _disc_guide() -> SeasonGuide:
+        return SeasonGuide(
+            series=SeriesInfo(name="Test Show", tmdb_id=42, imdb_id="tt1", first_air_year=2020),
+            season=1,
+            episodes=[
+                EpisodeInfo(season=1, episode=number, title=f"Episode {number}", plot=f"plot {number}")
+                for number in range(1, 27)
+            ],
+        )
+
+    class CountingOsdt:
+        SOURCE_NAME = "OpenSubtitles"
+
+        def __init__(self, references: dict) -> None:
+            self._references = references
+            self.calls: list[int] = []
+
+        def reference_transcript(self, *, tmdb_id=None, imdb_id=None, season, episode, languages):  # noqa: ANN001, ANN003
+            self.calls.append(episode)
+            return self._references.get(episode)
+
+    def _transcripts(self) -> dict:
+        return {
+            "title_t00.mkv": Transcript(
+                source="srt",
+                language="ger",
+                lines=[SubtitleLine(start_seconds=100.0, end_seconds=101.0, text="Some dialog line")],
+            )
+        }
+
+    def _probed(self) -> dict:
+        return {
+            "title_t00.mkv": make_mkv("title_t00.mkv", mpls="00800.mpls", duration=42 * 60 + 30, size=2_028_000_000),
+            "title_t01.mkv": make_mkv("title_t01.mkv", mpls="00801.mpls", duration=41 * 60 + 55, size=2_011_000_000),
+        }
+
+    def _pipeline(self, config: AppConfig, discdb_root: Path, osdt) -> object:
+        # Disable the conclusive fast path so the subtitle stage (reference
+        # fetches) actually runs — the reference-call count is the assertion.
+        config.matching = config.matching.model_copy(update={"auto_accept_confidence": 1.01})
+        return build_pipeline(
+            config,
+            ffprobe=FakeFfprobe(self._probed()),
+            disc_db_client=LocalDiscDbImporter(discdb_root),
+            tmdb=FakeTmdb(self._disc_guide()),
+            opensubtitles=osdt,
+            subtitle_extractor=FakeSubtitleExtractor(self._transcripts()),
+        )
+
+    def test_disc_constraint_limits_references_and_guide(
+        self, config: AppConfig, rip_folder: Path, thediscdb_repo: Path
+    ) -> None:
+        osdt = self.CountingOsdt({})
+        pipeline = self._pipeline(config, thediscdb_repo, osdt)
+        report = pipeline.scan_folder(
+            rip_folder,
+            series="Test Show",
+            season=1,
+            options=ScanOptions(depth="fast", use_disc_db=True, use_subtitles=True),
+        )
+        # only the disc's episodes are fetched — 2 instead of 26
+        assert sorted(osdt.calls) == [1, 2], f"references must be limited to the disc episodes: {osdt.calls}"
+        assert [episode.episode for episode in report.guide.episodes] == [1, 2]
+        constraint_lines = [r for r in report.pillar_reports if "Disc-constrained" in r.detail]
+        assert constraint_lines, "the report must name the disc constraint"
+        assert "2 of 26" in constraint_lines[0].detail
+
+    def test_no_disc_identified_scans_all_episodes(self, config: AppConfig, rip_folder: Path, tmp_path: Path) -> None:
+        empty_discdb = tmp_path / "empty-discdb"
+        (empty_discdb / "data" / "series").mkdir(parents=True)
+        osdt = self.CountingOsdt({})
+        pipeline = self._pipeline(config, empty_discdb, osdt)
+        report = pipeline.scan_folder(
+            rip_folder,
+            series="Test Show",
+            season=1,
+            options=ScanOptions(depth="fast", use_disc_db=True, use_subtitles=True),
+        )
+        assert sorted(osdt.calls) == list(range(1, 27)), "without a disc the whole season is scanned"
+        assert len(report.guide.episodes) == 26
+        lines = [r for r in report.pillar_reports if "scanning all" in r.detail]
+        assert lines, "the fallback must be visible in the report"
+
+    def test_weak_layout_keeps_full_season(self, config: AppConfig, rip_folder: Path, thediscdb_repo: Path) -> None:
+        # second file matches neither MPLS nor duration -> layout 0.5 < 0.8
+        probed = self._probed()
+        probed["title_t01.mkv"] = make_mkv("title_t01.mkv", mpls="00999.mpls", duration=10.0, size=1)
+        osdt = self.CountingOsdt({})
+        config.matching = config.matching.model_copy(update={"auto_accept_confidence": 1.01})
+        pipeline = build_pipeline(
+            config,
+            ffprobe=FakeFfprobe(probed),
+            disc_db_client=LocalDiscDbImporter(thediscdb_repo),
+            tmdb=FakeTmdb(self._disc_guide()),
+            opensubtitles=osdt,
+            subtitle_extractor=FakeSubtitleExtractor(self._transcripts()),
+        )
+        report = pipeline.scan_folder(
+            rip_folder,
+            series="Test Show",
+            season=1,
+            options=ScanOptions(depth="fast", use_disc_db=True, use_subtitles=True),
+        )
+        assert sorted(osdt.calls) == list(range(1, 27)), "a weak layout must not constrain the scan"
+        assert len(report.guide.episodes) == 26
+
+    def test_two_concurrent_discs_disable_constraint(
+        self, config: AppConfig, rip_folder: Path, tmp_path: Path
+    ) -> None:
+        # two different disc entries each confirmed fully by the same rip files
+        root = tmp_path / "ambiguous-discdb"
+        release = root / "data" / "series" / "Test Show (2020)" / "season-1"
+        release.mkdir(parents=True)
+        for disc_index in (1, 2):
+            payload = {
+                "Index": disc_index,
+                "Slug": "blu-ray",
+                "Name": f"Test Show Disc {disc_index}",
+                "Format": "Blu-Ray",
+                "ContentHash": f"H{disc_index}",
+                "GlobalDiscId": f"G{disc_index}",
+                "Titles": [
+                    {
+                        "Index": 0,
+                        "SourceFile": "00800.mpls",
+                        "SegmentMap": "1-11,12",
+                        "Duration": "0:42:30",
+                        "Size": 2_028_000_000,
+                        "Item": {"Title": "Pilot", "Type": "Episode", "Season": "1", "Episode": "1"},
+                    },
+                    {
+                        "Index": 1,
+                        "SourceFile": "00801.mpls",
+                        "SegmentMap": "1-11,12",
+                        "Duration": "0:41:55",
+                        "Size": 2_011_000_000,
+                        "Item": {"Title": "Second Wave", "Type": "Episode", "Season": "1", "Episode": "2"},
+                    },
+                ],
+            }
+            (release / f"disc0{disc_index}.json").write_text(json.dumps(payload), encoding="utf-8")
+        osdt = self.CountingOsdt({})
+        pipeline = self._pipeline(config, root, osdt)
+        report = pipeline.scan_folder(
+            rip_folder,
+            series="Test Show",
+            season=1,
+            options=ScanOptions(depth="fast", use_disc_db=True, use_subtitles=True),
+        )
+        assert sorted(osdt.calls) == list(range(1, 27)), "ambiguous discs must not constrain the scan"
+        assert len(report.guide.episodes) == 26
+
+    def test_disc_episodes_outside_guide_skip_constraint(
+        self, config: AppConfig, rip_folder: Path, tmp_path: Path
+    ) -> None:
+        # the disc maps episodes 27/28 which are not part of the season guide
+        root = tmp_path / "off-guide-discdb"
+        release = root / "data" / "series" / "Test Show (2020)" / "season-1"
+        release.mkdir(parents=True)
+        payload = {
+            "Index": 1,
+            "Slug": "blu-ray",
+            "Name": "Test Show Disc",
+            "Format": "Blu-Ray",
+            "ContentHash": "H",
+            "GlobalDiscId": "G",
+            "Titles": [
+                {
+                    "Index": 0,
+                    "SourceFile": "00800.mpls",
+                    "SegmentMap": "1-11,12",
+                    "Duration": "0:42:30",
+                    "Size": 2_028_000_000,
+                    "Item": {"Title": "Out One", "Type": "Episode", "Season": "1", "Episode": "27"},
+                },
+                {
+                    "Index": 1,
+                    "SourceFile": "00801.mpls",
+                    "SegmentMap": "1-11,12",
+                    "Duration": "0:41:55",
+                    "Size": 2_011_000_000,
+                    "Item": {"Title": "Out Two", "Type": "Episode", "Season": "1", "Episode": "28"},
+                },
+            ],
+        }
+        (release / "disc01.json").write_text(json.dumps(payload), encoding="utf-8")
+        osdt = self.CountingOsdt({})
+        pipeline = self._pipeline(config, root, osdt)
+        report = pipeline.scan_folder(
+            rip_folder,
+            series="Test Show",
+            season=1,
+            options=ScanOptions(depth="fast", use_disc_db=True, use_subtitles=True),
+        )
+        assert sorted(osdt.calls) == list(range(1, 27)), "off-guide disc episodes must not constrain"
+        skipped = [r for r in report.pillar_reports if "constraint skipped" in r.detail.lower()]
+        assert skipped, "the skipped constraint must be reported"
+
+
+# ---------------------------------------------------------------------------
+# User feedback: an OCR engine switch in the workspace (rapidocr vs. Windows
+# OCR) — session-local like the depth selector; the config stays the default.
+# ---------------------------------------------------------------------------
+
+
+class TestOcrBackendOverride:
+    def _captured_engine(self, monkeypatch):  # noqa: ANN001, ANN202
+        captured: dict = {}
+
+        class FakeEngine:
+            def __init__(self, **kwargs) -> None:  # noqa: ANN003
+                captured.update(kwargs)
+
+            def probe(self):  # noqa: ANN201
+                from episodematch.extractors.ocr_engine import BackendAvailability
+
+                return BackendAvailability("fake", True)
+
+        monkeypatch.setattr("episodematch.matcher.pipeline.OcrEngine", FakeEngine)
+        return captured
+
+    def test_workspace_override_beats_config(self, config: AppConfig, monkeypatch: pytest.MonkeyPatch) -> None:
+        config.extraction = config.extraction.model_copy(update={"ocr_backend": "rapidocr"})
+        captured = self._captured_engine(monkeypatch)
+        pipeline = build_pipeline(config)
+        pipeline._ocr_preference_override = "winrt"
+        pipeline._ocr_engine()
+        assert captured["preferred"] == ["winrt"], "the workspace override must win over the config"
+
+    def test_config_default_used_without_override(self, config: AppConfig, monkeypatch: pytest.MonkeyPatch) -> None:
+        config.extraction = config.extraction.model_copy(update={"ocr_backend": "winrt"})
+        captured = self._captured_engine(monkeypatch)
+        pipeline = build_pipeline(config)
+        pipeline._ocr_engine()
+        assert captured["preferred"] == ["winrt"]
+
+    def test_auto_means_no_preference(self, config: AppConfig, monkeypatch: pytest.MonkeyPatch) -> None:
+        config.extraction = config.extraction.model_copy(update={"ocr_backend": "auto"})
+        captured = self._captured_engine(monkeypatch)
+        pipeline = build_pipeline(config)
+        pipeline._ocr_engine()
+        assert captured["preferred"] is None
+
+    def test_engine_cache_invalidated_on_override_change(
+        self, config: AppConfig, rip_folder: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from episodematch.matcher.pipeline import Pipeline
+
+        pipeline = build_pipeline(config)
+        sentinel = object()
+        pipeline._ocr = sentinel  # a previously built engine
+        pipeline._ocr_preference_override = "auto"
+        # direct call of the scan-level override bookkeeping
+        pipeline._set_ocr_override("winrt")
+        assert pipeline._ocr is None, "changing the preference must drop the cached engine"
+
+    def test_scan_options_override_reaches_pipeline(
+        self, config: AppConfig, rip_folder: Path
+    ) -> None:
+        mkv = make_mkv("title_t00.mkv", mpls="09999.mpls", duration=2500.0, size=1)
+
+        class FakeVisual:
+            def scan(self, mkv_path, *, duration_seconds=None, max_frames=None, chapter_marks=None):  # noqa: ANN001, ANN202
+                return []
+
+        pipeline = build_pipeline(
+            config,
+            ffprobe=FakeFfprobe({"title_t00.mkv": mkv}),
+            disc_db_client=None,
+            tmdb=FakeTmdb(make_guide()),
+            frame_scanner=FakeVisual(),
+        )
+        pipeline.scan_folder(
+            rip_folder,
+            series="Test Show",
+            season=1,
+            options=ScanOptions(depth="deep", use_disc_db=False, use_subtitles=False, use_audio=False, use_llm=False, ocr_backend="winrt"),
+        )
+        assert pipeline._ocr_preference_override == "winrt"
+
+
+class TestResolvedOcrEngineVisible:
+    """User feedback: the GUI must show which OCR engine actually runs —
+    the resolved backend is reported as a progress message at the visual
+    stage start (the activity line shows it)."""
+
+    def test_scan_reports_the_resolved_ocr_engine(
+        self, config: AppConfig, rip_folder: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from episodematch.extractors.ocr_engine import BackendAvailability
+
+        events: list = []
+
+        class FakeEngine:
+            def __init__(self, **kwargs) -> None:  # noqa: ANN003
+                self.backend = type("FakeBackend", (), {"name": "fake-engine"})()
+
+            def probe(self):  # noqa: ANN201
+                return BackendAvailability("fake-engine", True)
+
+        monkeypatch.setattr("episodematch.matcher.pipeline.OcrEngine", FakeEngine)
+        mkv = make_mkv("title_t00.mkv", mpls="09999.mpls", duration=2500.0, size=1)
+        mkv2 = make_mkv("title_t01.mkv", mpls="09998.mpls", duration=2490.0, size=1)
+
+        class FakeVisual:
+            def scan(self, mkv_path, *, duration_seconds=None, max_frames=None, chapter_marks=None):  # noqa: ANN001, ANN202
+                return []
+
+        pipeline = build_pipeline(
+            config,
+            ffprobe=FakeFfprobe({"title_t00.mkv": mkv, "title_t01.mkv": mkv2}),
+            disc_db_client=None,
+            tmdb=FakeTmdb(make_guide()),
+            frame_scanner=FakeVisual(),
+            progress=events.append,
+        )
+        pipeline.scan_folder(
+            rip_folder,
+            series="Test Show",
+            season=1,
+            options=ScanOptions(depth="deep", use_disc_db=False, use_subtitles=False, use_audio=False, use_llm=False),
+        )
+        assert any("OCR engine: fake-engine" in event.message for event in events), (
+            "the resolved OCR engine must be reported for the UI"
+        )

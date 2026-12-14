@@ -17,8 +17,9 @@ import logging
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 
 from episodematch.core.exceptions import ExtractionError
 from episodematch.core.models import MkvFile, StreamInfo, SubtitleFormat, SubtitleLine, Transcript
@@ -31,6 +32,58 @@ from episodematch.extractors.pgs_parser import (
 )
 
 logger = logging.getLogger(__name__)
+
+def _run_cancellable(
+    command,
+    *,
+    timeout: float,
+    cancel: Callable[[], bool] | None,
+    capture_output: bool = False,
+    text: bool = False,
+    check: bool = False,
+    **kwargs,
+):
+    """Run a subprocess with prompt cancellation (user feedback).
+
+    ``subprocess.run`` blocks until completion or the full timeout — a
+    cancelled scan had to wait out the whole dump timeout (up to 10 minutes).
+    This polls instead and stops the process within a second of the cancel
+    flag being set, raising :class:`ExtractionError`; the regular timeout is
+    still enforced when no cancel arrives.
+    """
+    popen_kwargs = dict(kwargs)
+    if capture_output:
+        popen_kwargs.setdefault("stdout", subprocess.PIPE)
+        popen_kwargs.setdefault("stderr", subprocess.PIPE)
+    if text:
+        popen_kwargs["text"] = True
+    process = subprocess.Popen(command, **popen_kwargs)
+    deadline = time.monotonic() + timeout
+
+    def _stop() -> None:
+        process.terminate()
+        try:
+            process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+
+    while True:
+        try:
+            out, err = process.communicate(timeout=0.2)
+            break
+        except subprocess.TimeoutExpired:
+            if cancel is not None and cancel():
+                _stop()
+                raise ExtractionError("Scan cancelled by user")
+            if time.monotonic() >= deadline:
+                _stop()
+                raise subprocess.TimeoutExpired(command, timeout)
+    completed = subprocess.CompletedProcess(command, process.returncode, out, err)
+    if check and process.returncode:
+        raise subprocess.CalledProcessError(process.returncode, command, out, err)
+    return completed
+
 
 # ---------------------------------------------------------------------------
 # Native subtitle text parsers (pure functions, fully testable)
@@ -329,6 +382,8 @@ class SubtitleExtractor:
         subtitle_edit_path: Path | None = None,
         seconv_path: Path | None = None,
         subtitle_edit_timeout: float = 180.0,
+        extract_timeout: float = 600.0,
+        cancel: Callable[[], bool] | None = None,
         seconv_ocr_engine: str = "nocr",
         seconv_ocr_db: Path | str | None = None,
     ) -> None:
@@ -340,12 +395,20 @@ class SubtitleExtractor:
         self._subtitle_edit = Path(subtitle_edit_path) if subtitle_edit_path else None
         self._seconv = Path(seconv_path) if seconv_path else None
         self._subtitle_edit_timeout = subtitle_edit_timeout
+        # User feedback: configurable dump timeout + cooperative cancellation —
+        # a cancelled scan stops the running tool instead of waiting it out.
+        self._extract_timeout = extract_timeout
+        self._cancel = cancel
         self._seconv_ocr_engine = seconv_ocr_engine
         self._seconv_ocr_db = seconv_ocr_db
         # Set when the SE CLI proves to require manual interaction (GUI OCR
         # dialog): every later track then skips it immediately.
         self._se_broken = False
         self._work_dir.mkdir(parents=True, exist_ok=True)
+
+    def _run(self, command, *, timeout: float, **kwargs):
+        """Cancellable subprocess runner bound to this extractor's cancel flag."""
+        return _run_cancellable(command, timeout=timeout, cancel=self._cancel, **kwargs)
 
     # -- public API ----------------------------------------------------------
 
@@ -463,7 +526,7 @@ class SubtitleExtractor:
     def _run_mkvextract_text(self, mkv_path: Path, track_index: int, out_path: Path) -> str | None:
         command = [str(self._mkvextract), "tracks", str(mkv_path), f"{track_index}:{out_path}"]
         try:
-            completed = subprocess.run(
+            completed = self._run(
                 command,
                 capture_output=True,
                 text=True, encoding="utf-8", errors="replace",
@@ -494,7 +557,7 @@ class SubtitleExtractor:
             str(out_path),
         ]
         try:
-            completed = subprocess.run(
+            completed = self._run(
                 command,
                 capture_output=True,
                 text=True, encoding="utf-8", errors="replace",
@@ -647,11 +710,11 @@ class SubtitleExtractor:
                 f"{track.index}:{idx_path}",
             ]
             try:
-                completed = subprocess.run(
+                completed = self._run(
                     dump_command,
                     capture_output=True,
                     text=True, encoding="utf-8", errors="replace",
-                    timeout=600,
+                    timeout=self._extract_timeout,
                     check=False,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
@@ -664,7 +727,7 @@ class SubtitleExtractor:
                 )
             convert_command = [str(self._seconv), str(idx_path), "--format", "sup"]
             try:
-                completed = subprocess.run(
+                completed = self._run(
                     convert_command,
                     capture_output=True,
                     text=True, encoding="utf-8", errors="replace",
@@ -748,7 +811,7 @@ class SubtitleExtractor:
         srt_path = sup_path.with_suffix(".srt")
         srt_path.unlink(missing_ok=True)
         try:
-            completed = subprocess.run(
+            completed = self._run(
                 command,
                 capture_output=True,
                 text=True, encoding="utf-8", errors="replace",
@@ -825,11 +888,11 @@ class SubtitleExtractor:
                 str(out_path),
             ]
             try:
-                completed = subprocess.run(
+                completed = self._run(
                     command,
                     capture_output=True,
                     text=True, encoding="utf-8", errors="replace",
-                    timeout=600,
+                    timeout=self._extract_timeout,
                     check=False,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
@@ -841,11 +904,11 @@ class SubtitleExtractor:
         if self._mkvextract is not None and self._mkvextract.is_file():
             command = [str(self._mkvextract), "tracks", str(mkv.path), f"{track.index}:{out_path}"]
             try:
-                completed = subprocess.run(
+                completed = self._run(
                     command,
                     capture_output=True,
                     text=True, encoding="utf-8", errors="replace",
-                    timeout=600,
+                    timeout=self._extract_timeout,
                     check=False,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )

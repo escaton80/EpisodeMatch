@@ -1,5 +1,5 @@
 🚨 **PLEASE READ BEFORE DOWNLOADING (Early Beta & Manage Your Expectations):**
-This is **v0.12.3 — an early, experimental beta**, and **I really don't want to overpromise here!** Please **only download this if you enjoy testing raw, early software and fully expect that things might fail or not work on your setup.**
+This is **v0.12.4 — an early, experimental beta**, and **I really don't want to overpromise here!** Please **only download this if you enjoy testing raw, early software and fully expect that things might fail or not work on your setup.**
 * **Your mileage WILL vary:** While I had successful test runs on my own discs, a lot of the matching logic (especially the subtitle comparison) is still heavily based on theory. Just because it worked on my test rips does **not** mean you will automatically get the same results on yours!
 * **USE AT YOUR OWN RISK — NO GUARANTEES:** Even though the renamer has an undo journal, **DO NOT run this on video files you don't have a backup of** (or can't easily re-rip). Always test on a backup copy first! I take zero responsibility for mangled filenames or broken MKV headers.
 
@@ -21,7 +21,7 @@ then renames the files into Plex/Jellyfin/Emby layout (with an undo journal), wr
 episode titles into the MKV header, and optionally cleans tracks or queues the results
 for AV1 encoding.
 
-> **Status: early public beta (v0.12.3).** The **Disc DB**, **Subtitles** and
+> **Status: early public beta (v0.12.4).** The **Disc DB**, **Subtitles** and
 > **Title-card OCR** pillars are ready for testing and are what the tool is built around
 > (the OCR pillar assigns **70–90 % of episodes** when the show displays its episode
 > titles on screen).
@@ -130,6 +130,12 @@ Two safety rules were learned from real discs:
 - A duration/size coincidence below 45 % **without** an MPLS or index identifier is
   **discarded as noise** (it otherwise breeds cross-season ghost matches).
 
+When the disc layout is conclusively identified (MPLS + duration confirming the
+published episode playlists), the later pillars are **constrained to that disc's
+episodes** — four candidates instead of the whole season, with correspondingly
+fewer reference-subtitle downloads. If no single disc is identified, the scan
+falls back to the full season.
+
 With a pinned disc URL this pillar resolves whole discs correctly even in the hard cases:
 a South Park disc where MakeMKV wrote the *disc label* instead of the MPLS into the title
 tag and all nine episodes are exactly 22:06 long resolved **9/9 files at 100 %** via the
@@ -234,7 +240,8 @@ season guide.
 
 - **Dual OCR backends**: the OCR built into Windows (WinRT) plus
   [RapidOCR](https://github.com/RapidAI/RapidOCR) as the second engine — selectable
-  via `extraction.ocr_backend` in the config. RapidOCR reads stylized/title fonts
+  via the **OCR switch in the Workspace** (Auto / RapidOCR / Windows OCR, per scan),
+  `match --ocr-backend`, or `extraction.ocr_backend` in the config as the default. RapidOCR reads stylized/title fonts
   noticeably better (0.92–0.99 confidence where WinRT
   misread them).
 - **Grayscale retry**: a frame that reads empty or noise-only is re-OCRed on a
@@ -297,6 +304,7 @@ environment variables take precedence:
 | LLM API key / base URL / model | `llm_*` | `EPISODEMATCH_LLM_*` | BigModel GLM `glm-4-flash` |
 | Preferred subtitle languages | `preferred_languages` | — | `["ger", "deu", "eng"]` |
 | Naming template | `naming.episode_template` | — | `{series}/Season {season:02d}/…` |
+| Subtitle extract timeout | `extraction.extract_timeout_seconds` | — | `600` s (lower it to fail fast on hanging tools; cancelling a scan stops the tool immediately) |
 | AV1 preset / CRF | `av1_preset`, `av1_crf` | — | `6` / `30` |
 
 ## External tools
@@ -325,7 +333,7 @@ machine, keeping the archives GPL-clean).
 
 ## Status: what's ready and what's not
 
-This is the **early public beta (v0.12.3)**. Pillars 1, 2 and 4 are ready for testing and
+This is the **early public beta (v0.12.4)**. Pillars 1, 2 and 4 are ready for testing and
 were validated against real rips (DVD test sets: **9/11 files assigned from title cards
 alone** — no DiscDB entry, no subtitle references — plus stylized title fonts calibrated).
 For shows that display their episode titles, the title-card pillar assigns
@@ -370,7 +378,7 @@ Begründung — und benennt sie anschließend Plex/Jellyfin/Emby-gerecht um (mit
 Undo-Journal), schreibt den Episodentitel per `mkvpropedit` in den MKV-Header und kann
 optional Spuren bereinigen oder für AV1-Encoding in eine Warteschlange stellen.
 
-> **Status: frühe öffentliche Beta (v0.12.3).** Die Säulen **Disc DB**, **Subtitles** und
+> **Status: frühe öffentliche Beta (v0.12.4).** Die Säulen **Disc DB**, **Subtitles** und
 > **Title-card OCR** sind bereit für Tests — die OCR-Säule ordnet **70–90 % der Folgen**
 > zu, wenn die Serie ihre Episodentitel einblendet. Alles andere (Audio/Whisper, LLM arbiter, die
 > Seiten Visual Verify und Post-Processing) ist **bewusst noch nicht fertig** und ist im
@@ -408,6 +416,12 @@ Disc mit MakeMKV gescannt haben.
    Disc-Playlist); Index-Kollisionen **ohne** passende Dauer werden ignoriert
    (unterschiedliche MakeMKV-Versionen nummerieren Playlists anders — otherwise falsche
    Zuordnungen).
+
+Ist die Disc eindeutig identifiziert (MPLS + Dauer bestätigen die veröffentlichten
+Episoden-Playlists), werden die folgenden Säulen auf die Episoden **dieser Disc**
+begrenzt — vier Kandidaten statt der ganzen Staffel, mit entsprechend weniger
+Referenz-Untertitel-Downloads. Ohne eindeutige Disc-Identifikation wird die ganze
+Staffel gescannt.
 
 Live-verifiziert: South Park S6D1 — MakeMKV schrieb den Disc-Namen statt der MPLS in den
 Title-Tag und alle 9 Episoden sind exakt 22:06 lang → **9/9 korrekt @ 100 %** über den
@@ -458,8 +472,9 @@ TMDB-Staffel-Guide gematcht.
 
 Im Detail: Probe-Raster im Titel-Fenster (2,5-s-Raster, in ±10-s-Zonen um jede
 MKV-Kapitelmarke auf 1 s verdichtet), gleichmäßiges Sampling im Abspann; zwei
-OCR-Backends (Windows-WinRT + RapidOCR, wählbar; RapidOCR liest stilisierte Fonts
-deutlich besser) mit Graustufen-Retry bei leeren Frames; Titel-Abgleich mit vier Guards
+OCR-Backends (Windows-WinRT + RapidOCR, wählbar über den **OCR-Schalter im
+Workspace**, `match --ocr-backend` oder `extraction.ocr_backend`; RapidOCR liest
+stilisierte Fonts deutlich besser) mit Graustufen-Retry bei leeren Frames; Titel-Abgleich mit vier Guards
 aus echten Discs (Serienlogo-Filter, Teaser-Card-Filter im Abspann, Kurz-Titel-Schutz,
 OCR-Abstands-Normalisierung); Credit-Namen mit Staffel-IDF (in vielen Folgen
 Genannte verblassen); Serien-Cast-Hinweise als Evidence ohne Episoden-Score. Jeder

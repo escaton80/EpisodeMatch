@@ -184,6 +184,19 @@ class WorkspaceView(QWidget):
         row2.addWidget(browse)
         row2.addWidget(QLabel("Depth"))
         row2.addWidget(self._depth_combo)
+        # User feedback: per-scan OCR engine switch (Auto / RapidOCR / Windows
+        # OCR) — session-local like the depth preset; the config stays default.
+        self._ocr_engine_combo = QComboBox()
+        self._ocr_engine_combo.addItem("Auto (config)", None)
+        self._ocr_engine_combo.addItem("RapidOCR", "rapidocr")
+        self._ocr_engine_combo.addItem("Windows OCR", "winrt")
+        self._ocr_engine_combo.setToolTip(
+            "OCR engine for the title-card scan.\n"
+            "Auto = the configured default (extraction.ocr_backend).\n"
+            "Use the switch to A/B compare engines on stubborn fonts."
+        )
+        row2.addWidget(QLabel("OCR"))
+        row2.addWidget(self._ocr_engine_combo)
         card.add_layout(row2)
 
         row3 = QHBoxLayout()
@@ -425,6 +438,7 @@ class WorkspaceView(QWidget):
             use_visual=checks["use_visual"].isChecked(),
             use_llm=checks["use_llm"].isChecked(),
             discdb_url=self._discdb_url_edit.text().strip() or None,
+            ocr_backend=self._ocr_engine_combo.currentData(),
         )
 
     def _set_scan_running(self, running: bool) -> None:

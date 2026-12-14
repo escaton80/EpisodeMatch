@@ -97,6 +97,9 @@ class ScanOptions:
     # Direct TheDiscDb disc/release URL (e.g. pasted from the website) — skips
     # the season heuristic and loads exactly that disc instead of all releases.
     discdb_url: str | None = None
+    # User feedback: per-scan OCR engine switch (workspace UI / CLI).
+    # None = the config default (``extraction.ocr_backend``).
+    ocr_backend: str | None = None
 
 
 @dataclass
@@ -160,6 +163,10 @@ class Pipeline:
         self._osdt = opensubtitles
         self._subdl = subdl
         self._ocr = ocr
+        # The engine cache is preference-bound: a scan-level override must drop
+        # it, but an INJECTED engine (tests/hosts) is never discarded.
+        self._ocr_injected = ocr is not None
+        self._ocr_preference_override: str | None = None
         self._subtitle_extractor = subtitle_extractor
         self._audio_snipper = audio_snipper
         self._frame_scanner = frame_scanner
@@ -239,9 +246,25 @@ class Pipeline:
             return self._subdl_client()
         return self._osdt_client()
 
+    def _set_ocr_override(self, preference: str | None) -> None:
+        """Apply a scan-level OCR engine preference (user feedback).
+
+        The cached engine is preference-bound — changing the preference drops
+        it (an injected engine is kept; the host owns it)."""
+        if preference == self._ocr_preference_override:
+            return
+        self._ocr_preference_override = preference
+        if not self._ocr_injected:
+            self._ocr = None
+        logger.info(
+            "OCR engine preference: %s (%s)",
+            preference or self._config.extraction.ocr_backend,
+            "workspace override" if preference else "config default",
+        )
+
     def _ocr_engine(self) -> OcrEngine:
         if self._ocr is None:
-            preference = self._config.extraction.ocr_backend
+            preference = self._ocr_preference_override or self._config.extraction.ocr_backend
             preferred = [preference] if preference and preference.lower() != "auto" else None
             self._ocr = OcrEngine(
                 bin_dir=self._config.resolved_bin_dir,
@@ -282,6 +305,8 @@ class Pipeline:
             self._subtitle_extractor = SubtitleExtractor(
                 mkvextract_path=mkvextract,
                 ffmpeg_path=ffmpeg,
+                extract_timeout=self._config.extraction.extract_timeout_seconds,
+                cancel=self._cancelled,
                 ocr=ocr,
                 work_dir=self._config.subtitle_cache_dir,
                 subtitle_edit_path=subtitle_edit,
@@ -385,6 +410,7 @@ class Pipeline:
     ) -> ScanReport:
         """Scan all ``.mkv`` files in ``folder`` and solve the global assignment."""
         options = options or ScanOptions()
+        self._set_ocr_override(options.ocr_backend)
         folder = Path(folder)
         if not folder.is_dir():
             raise EpisodeMatchError(f"Folder not found: {folder}")
@@ -396,6 +422,9 @@ class Pipeline:
         # Review 1.3: disc titles collected during the fast stage, used later
         # for title precedence (disc title beats a different TMDB title).
         self._disc_episode_titles: dict[int, tuple[MatchCandidate, str]] = {}
+        # User feedback (v0.12.4): the single disc the rip provably is —
+        # (disc, episode numbers) — used to constrain the later pillars.
+        self._disc_constraint: tuple[ParsedDisc, list[int]] | None = None
         self._progress(PipelineStage.PROBE, f"Probing {len(files)} files…", percent=0.0)
 
         # Stage 1: probe
@@ -427,6 +456,13 @@ class Pipeline:
             )
         report.assignment.series = guide.series
 
+        # User feedback (v0.12.4): constrain all later pillars to the disc's
+        # episodes — 4 candidates instead of the whole season, far fewer
+        # reference downloads, robust against numbering differences.
+        if options.use_disc_db:
+            guide = self._apply_disc_constraint(guide, report)
+            report.guide = guide
+
         # Review 1.3: the disc's own title wins over a DIFFERENT TMDB title —
         # recorded as display-only evidence, and the solver labels the file
         # with the disc's (broadcast) title.
@@ -457,6 +493,10 @@ class Pipeline:
             if options.use_audio and options.depth == "deep":
                 self._stage_audio(probed, report, options)
             if options.use_visual and options.depth == "deep":
+                # User feedback: show WHICH OCR engine actually runs (the
+                # resolved backend, not the requested preference) — the GUI's
+                # activity line displays this progress message.
+                self._progress(PipelineStage.VISUAL, f"OCR engine: {self._ocr_engine().backend.name}")
                 self._stage_visual(probed, guide, report, options)
             if options.use_llm and options.depth == "deep":
                 self._stage_llm(probed, guide, report)
@@ -623,6 +663,80 @@ class Pipeline:
         # (…_t07.mkv) identifies the title near-conclusively.
         self._apply_disc_matches(probed, report, discs, source=url, index_weight=0.90, season=season, pinned=True)
 
+    def _select_disc_constraint(
+        self,
+        discs: list[ParsedDisc],
+        disc_layout_scores: dict[str, float],
+        *,
+        season: int,
+    ) -> tuple[ParsedDisc, list[int]] | None:
+        """The single disc the rip provably is, or None (user feedback v0.12.4).
+
+        A disc qualifies when its layout gate confirms >= 80 % of its episode
+        playlists by MPLS name AND duration (``score_disc_layout``) and it has
+        episode mappings for the requested season. Two qualifying discs are
+        ambiguous — no constraint (conservative: a season-wide scan).
+        """
+        candidates: list[tuple[float, ParsedDisc, list[int]]] = []
+        for disc in discs:
+            layout = disc_layout_scores.get(disc_key(disc), 0.0)
+            episodes = sorted(
+                {
+                    title.episode
+                    for title in disc.episodes()
+                    if title.season == season and title.episode is not None
+                }
+            )
+            if layout >= 0.8 and episodes:
+                candidates.append((layout, disc, episodes))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        if len(candidates) > 1 and candidates[1][0] >= 0.8:
+            return None
+        _best_layout, best_disc, best_episodes = candidates[0]
+        return best_disc, best_episodes
+
+    def _apply_disc_constraint(self, guide: SeasonGuide, report: ScanReport) -> SeasonGuide:
+        """Constrain the guide to the identified disc's episodes (v0.12.4)."""
+        constraint = self._disc_constraint
+        if not guide.episodes:
+            return guide
+        if constraint is None:
+            self._report(
+                report,
+                "*",
+                "disc_db",
+                "ok",
+                f"No single disc identified — scanning all {len(guide.episodes)} episodes",
+            )
+            return guide
+        disc, episodes = constraint
+        wanted = set(episodes)
+        guide_numbers = {episode.episode for episode in guide.episodes}
+        if not wanted.issubset(guide_numbers):
+            self._report(
+                report,
+                "*",
+                "disc_db",
+                "ok",
+                "Disc constraint skipped: the disc's episodes are not all in the season guide",
+            )
+            return guide
+        selected = [episode for episode in guide.episodes if episode.episode in wanted]
+        if len(selected) >= len(guide.episodes):
+            return guide
+        codes = ", ".join(f"S{episode.season:02d}E{episode.episode:02d}" for episode in selected)
+        self._report(
+            report,
+            "*",
+            "disc_db",
+            "ok",
+            f"Disc-constrained scan: {disc.disc_name or disc.slug} — {codes} "
+            f"({len(selected)} of {len(guide.episodes)} episodes)",
+        )
+        return guide.model_copy(update={"episodes": selected})
+
     def _apply_disc_matches(
         self,
         probed: list[tuple[MkvFile, MatchCandidate]],
@@ -648,6 +762,9 @@ class Pipeline:
             disc_key(disc): score_disc_layout(disc, fingerprints, duration_tolerance=tolerance)
             for disc in discs
         }
+        # User feedback (v0.12.4): identify the ONE disc this rip provably is
+        # (layout gate >= 0.8) so the later pillars can be constrained to it.
+        self._disc_constraint = self._select_disc_constraint(discs, disc_layout_scores, season=season)
         for mkv, candidate in probed:
             fingerprint = DiscFingerprint.from_mkv(mkv)
             matches = match_fingerprint(
@@ -887,6 +1004,10 @@ class Pipeline:
                     ocr_max_events=min(options.ocr_max_events, self._config.extraction.pgs_max_events),
                 )
             except EpisodeMatchError as exc:
+                if self._cancelled():
+                    # User feedback: a cancellation inside a long tool call is
+                    # a scan abort, not a per-file failure.
+                    raise EpisodeMatchError("Scan cancelled by user") from exc
                 self._report(report, mkv.file_name, "subtitle", "failed", str(exc))
                 continue
             except Exception as exc:  # noqa: BLE001 - tool crash isolation

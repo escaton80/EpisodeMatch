@@ -42,6 +42,28 @@ from episodematch.extractors.subtitle_extractor import (
     strip_markup,
 )
 
+def _patch_popen(monkeypatch, run_like):
+    """Adapt a subprocess.run-style fake to the Popen interface used by the
+    cancellable runner (``_run_cancellable``): the fake executes synchronously
+    and its CompletedProcess is replayed through ``communicate``."""
+
+    class FakeProcess:
+        def __init__(self, command, **kwargs):  # noqa: ANN003
+            completed = run_like(command, capture_output=True, text=True)
+            self._stdout = completed.stdout
+            self._stderr = completed.stderr
+            self.returncode = completed.returncode
+
+        def communicate(self, timeout=None):  # noqa: ANN001
+            return self._stdout, self._stderr
+
+        def terminate(self) -> None: ...
+
+        def kill(self) -> None: ...
+
+    monkeypatch.setattr("episodematch.extractors.subtitle_extractor.subprocess.Popen", FakeProcess)
+
+
 # ---------------------------------------------------------------------------
 # SRT parser
 # ---------------------------------------------------------------------------
@@ -644,7 +666,7 @@ class TestSubtitleEditFastPath:
 
             return subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
 
-        monkeypatch.setattr("episodematch.extractors.subtitle_extractor.subprocess.run", fake_run)
+        _patch_popen(monkeypatch, fake_run)
         monkeypatch.setattr(
             SubtitleExtractor, "_dump_sup", lambda self, mkv, track: sup_path
         )
@@ -699,7 +721,7 @@ class TestSubtitleEditFastPath:
             )
             for index in range(100)
         ]
-        monkeypatch.setattr("episodematch.extractors.subtitle_extractor.subprocess.run", fake_run)
+        _patch_popen(monkeypatch, fake_run)
         monkeypatch.setattr(SubtitleExtractor, "_dump_sup", lambda self, mkv, track: sup_path)
         monkeypatch.setattr(
             "episodematch.extractors.subtitle_extractor.PgsSupParser",
@@ -847,7 +869,7 @@ class TestSubtitleEditFastPath:
             sup_path.write_bytes(sup_bytes)
             return sup_path
 
-        monkeypatch.setattr("episodematch.extractors.subtitle_extractor.subprocess.run", fake_run)
+        _patch_popen(monkeypatch, fake_run)
         monkeypatch.setattr(SubtitleExtractor, "_dump_sup", fake_dump)
 
         ocr = FakeOcrBackend(["FALLBACK LINE THAT IS LONG ENOUGH"])
@@ -898,7 +920,7 @@ class TestSubtitleEditFastPath:
             srt_path.write_text("1\n00:00:01,000 --> 00:00:02,000\nSeconv line here\n", encoding="utf-8")
             return sp.CompletedProcess(command, 0, stdout="", stderr="")
 
-        monkeypatch.setattr("episodematch.extractors.subtitle_extractor.subprocess.run", fake_run)
+        _patch_popen(monkeypatch, fake_run)
         monkeypatch.setattr(SubtitleExtractor, "_dump_sup", lambda self, mkv, track: sup_path)
 
         extractor = SubtitleExtractor(
@@ -939,7 +961,7 @@ class TestSubtitleEditFastPath:
             srt_path.write_text("1\n00:00:01,000 --> 00:00:02,000\nx\n", encoding="utf-8")
             return sp.CompletedProcess(command, 0, stdout="", stderr="")
 
-        monkeypatch.setattr("episodematch.extractors.subtitle_extractor.subprocess.run", fake_run)
+        _patch_popen(monkeypatch, fake_run)
         monkeypatch.setattr(SubtitleExtractor, "_dump_sup", lambda self, mkv, track: sup_path)
 
         db = tmp_path / "Latin.nocr"
@@ -1780,7 +1802,7 @@ class TestVobSubExtraction:
                 out.write_bytes(sup_bytes)
             return _subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
 
-        monkeypatch.setattr("episodematch.extractors.subtitle_extractor.subprocess.run", fake_run)
+        _patch_popen(monkeypatch, fake_run)
         ocr = FakeOcrBackend(["HELLO SUBTITLE TEXT"])
         extractor = self._extractor(tmp_path, ocr=ocr)
         mkv, track = _vob_track()
@@ -1860,7 +1882,7 @@ class TestVobSubExtraction:
                 Path(argv[1]).with_suffix(".sup").write_bytes(sup_bytes)
             return _subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
 
-        monkeypatch.setattr("episodematch.extractors.subtitle_extractor.subprocess.run", fake_run)
+        _patch_popen(monkeypatch, fake_run)
         extractor = self._extractor(tmp_path, ocr=FakeOcrBackend(["WORD"]))
         mkv, track = _vob_track()
 
@@ -2013,7 +2035,7 @@ class TestVobSubUsesFastOcr:
                 Path(argv[1]).with_suffix(".sup").write_bytes(sup_bytes)
             return _subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
 
-        monkeypatch.setattr("episodematch.extractors.subtitle_extractor.subprocess.run", fake_run)
+        _patch_popen(monkeypatch, fake_run)
         ocr = FastFakeOcr()
         extractor = self._extractor(tmp_path, ocr=ocr)
         mkv, track = _vob_track()
@@ -2105,3 +2127,125 @@ class TestHitFrameRetention:
         hit = scanner.classify_frame(frame, 1.0)
         assert hit is None  # unknown, keep_unknown off
         assert not frame.exists(), "non-hit frames must still be cleaned up"
+
+
+class TestOcrBackendSelection:
+    """User feedback round: ``auto`` must prefer RapidOCR (measured better on
+    stylized fonts), and a REQUESTED engine that is unavailable must be
+    reported instead of silently swapped."""
+
+    def _fake_factories(self, monkeypatch, *specs):  # noqa: ANN001, ANN002
+        from episodematch.extractors import ocr_engine as module
+
+        class FakeBackend:
+            def __init__(self, name: str, available: bool) -> None:
+                self.name = name
+                self._available = available
+                self.reason = "" if available else f"{name} not installed"
+
+            def probe(self):  # noqa: ANN201
+                return module.BackendAvailability(self.name, self._available, self.reason)
+
+        factories = tuple(
+            (lambda name=name, available=available, **kwargs: FakeBackend(name, available))
+            for name, available in specs
+        )
+        monkeypatch.setattr(module, "_BACKEND_FACTORIES", factories)
+        return module
+
+    def test_auto_factory_order_prefers_rapidocr(self) -> None:
+        from episodematch.extractors import ocr_engine as module
+
+        names = [factory(language="en-US", bin_dir=None).name for factory in module._BACKEND_FACTORIES]
+        assert names.index("rapidocr") < names.index("winrt"), (
+            "auto must prefer RapidOCR (measured better on stylized fonts)"
+        )
+
+    def test_auto_falls_back_to_winrt_when_rapidocr_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        module = self._fake_factories(monkeypatch, ("rapidocr", False), ("winrt", True))
+        assert module.OcrEngine().backend.name == "winrt"
+
+    def test_requested_unavailable_backend_warns(self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+        import logging
+
+        module = self._fake_factories(monkeypatch, ("rapidocr", False), ("winrt", True))
+        with caplog.at_level(logging.WARNING, logger="episodematch.extractors.ocr_engine"):
+            engine = module.OcrEngine(preferred=["rapidocr"])
+            assert engine.backend.name == "winrt"
+        assert "rapidocr" in caplog.text
+        assert "unavailable" in caplog.text.lower()
+
+    def test_requested_available_backend_wins_without_warning(self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+        import logging
+
+        module = self._fake_factories(monkeypatch, ("rapidocr", True), ("winrt", True))
+        with caplog.at_level(logging.WARNING, logger="episodematch.extractors.ocr_engine"):
+            engine = module.OcrEngine(preferred=["winrt"])
+            assert engine.backend.name == "winrt"
+        assert "unavailable" not in caplog.text.lower()
+
+
+class TestCancellableSubprocess:
+    """User feedback round: ``subprocess.run`` blocks until completion or the
+    full timeout (10 minutes for a hanging dump) — a cancelled scan had to
+    wait it out. The cancellable runner polls and stops within a second."""
+
+    def test_fast_command_returns_output(self) -> None:
+        import sys
+
+        from episodematch.extractors.subtitle_extractor import _run_cancellable
+
+        completed = _run_cancellable(
+            [sys.executable, "-c", "print('hello')"],
+            timeout=30,
+            cancel=None,
+            capture_output=True,
+            text=True,
+        )
+        assert completed.returncode == 0
+        assert "hello" in completed.stdout
+
+    def test_cancel_terminates_promptly(self) -> None:
+        import sys
+        import time
+
+        from episodematch.core.exceptions import ExtractionError
+        from episodematch.extractors.subtitle_extractor import _run_cancellable
+
+        state = {"cancelled": False}
+        start = time.perf_counter()
+        with pytest.raises(ExtractionError, match="cancelled"):
+            # flip the flag shortly after the process starts
+            deadline = time.monotonic() + 0.4
+            _run_cancellable(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                timeout=600,
+                cancel=lambda: (state.__setitem__("cancelled", time.monotonic() > deadline) or state["cancelled"]),
+                capture_output=True,
+                text=True,
+            )
+        elapsed = time.perf_counter() - start
+        assert elapsed < 5.0, f"cancel must end the process promptly, took {elapsed:.1f}s"
+
+    def test_timeout_still_enforced_without_cancel(self) -> None:
+        import subprocess
+        import sys
+
+        from episodematch.extractors.subtitle_extractor import _run_cancellable
+
+        with pytest.raises(subprocess.TimeoutExpired):
+            _run_cancellable(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                timeout=0.3,
+                cancel=None,
+                capture_output=True,
+                text=True,
+            )
+
+    def test_subtitle_service_uses_configured_timeout(self, config: AppConfig) -> None:
+        from episodematch.matcher.pipeline import Pipeline
+
+        config.extraction = config.extraction.model_copy(update={"extract_timeout_seconds": 42.0})
+        pipeline = Pipeline(config)
+        extractor = pipeline._subtitle_service()
+        assert extractor._extract_timeout == pytest.approx(42.0)

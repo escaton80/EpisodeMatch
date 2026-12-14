@@ -49,6 +49,11 @@ def run_pyinstaller(
     ]
     if icon is not None:
         command += ["--icon", str(icon)]
+    # User feedback round: RapidOCR is imported lazily inside the OCR probe —
+    # PyInstaller's static analysis alone dropped it from the bundles, so
+    # "auto"/"rapidocr" silently degraded to the Windows OCR. Collect the whole
+    # package including its model data files.
+    command += ["--collect-all", "rapidocr_onnxruntime"]
     for source, destination in (add_data or []):
         command += ["--add-data", f"{source}{os.pathsep}{destination}"]
     print("+", " ".join(command), flush=True)
@@ -77,6 +82,24 @@ def smoke_test(gui_exe: Path, cli_exe: Path) -> None:
     cli = subprocess.run([str(cli_exe), "version"], cwd=str(PROJECT_ROOT), check=False)
     if cli.returncode != 0:
         raise SystemExit(f"CLI smoke test failed (exit {cli.returncode})")
+    # The bundle must actually contain RapidOCR (the "auto" default) — the
+    # earlier release bundles silently shipped only the Windows OCR.
+    print(f"+ {cli_exe} check-env (OCR backend)", flush=True)
+    env = subprocess.run(
+        [str(cli_exe), "check-env"],
+        cwd=str(PROJECT_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    output = (env.stdout or "") + (env.stderr or "")
+    if "ocr" in output and "backend: rapidocr" not in output:
+        raise SystemExit(
+            "Smoke check failed: the bundle's OCR backend is not rapidocr — "
+            "is --collect-all rapidocr_onnxruntime effective?\n" + output[-800:]
+        )
     print("smoke tests OK", flush=True)
 
 

@@ -771,6 +771,18 @@ class TestSettingsSavePreservesHiddenFields:
     """Audit v0.12.1 batch 4 (4.2): saving settings must not reset matching
     fields the GUI does not expose (weights, thresholds)."""
 
+    def test_extract_timeout_field_roundtrip(self, qapp: QApplication, ui_context: AppContext) -> None:
+        """User feedback: the subtitle extract timeout is editable in the
+        Settings page (no config-file editing needed)."""
+        ui_context.config.extraction = ui_context.config.extraction.model_copy(
+            update={"extract_timeout_seconds": 300.0}
+        )
+        view = SettingsView(ui_context)
+        assert view._extract_timeout_spin.value() == 300
+        view._extract_timeout_spin.setValue(240)
+        view._on_save()
+        assert ui_context.config.extraction.extract_timeout_seconds == pytest.approx(240.0)
+
     def test_save_preserves_hidden_matching_fields(self, qapp: QApplication, ui_context: AppContext) -> None:
         # MatchingSettings is frozen: set the hidden fields via model_copy
         ui_context.config.matching = ui_context.config.matching.model_copy(
@@ -827,3 +839,23 @@ class TestEvidenceFrameThumbnail:
         card = EvidenceCard(evidence)
         thumbnails = [child for child in card.findChildren(QLabel) if child.objectName() == "FrameThumbnail"]
         assert thumbnails == [], "a missing frame file must render nothing"
+
+
+class TestOcrEngineSwitch:
+    """User feedback: the workspace offers a per-scan OCR engine switch
+    (Auto / RapidOCR / Windows OCR) — session-local, config stays the default."""
+
+    def test_combo_maps_to_scan_options(self, qapp: QApplication, ui_context: AppContext) -> None:
+        view = WorkspaceView(ui_context)
+        combo = view._ocr_engine_combo
+        assert combo.count() == 3
+        assert [combo.itemData(index) for index in range(combo.count())] == [None, "rapidocr", "winrt"]
+        combo.setCurrentIndex(2)
+        assert view._build_scan_options().ocr_backend == "winrt"
+        combo.setCurrentIndex(1)
+        assert view._build_scan_options().ocr_backend == "rapidocr"
+
+    def test_default_is_auto(self, qapp: QApplication, ui_context: AppContext) -> None:
+        view = WorkspaceView(ui_context)
+        assert view._ocr_engine_combo.currentIndex() == 0
+        assert view._build_scan_options().ocr_backend is None

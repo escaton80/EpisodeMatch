@@ -115,6 +115,10 @@ class ExtractionSettings(BaseModel):
     seconv_ocr_db: str = ""
     # Python-OCR fallback: hard cap on decoded/OCR'd PGS events (first N only).
     pgs_max_events: int = Field(default=40, ge=1, le=500)
+    # User feedback: the internal timeout of the subtitle dump/extract tools
+    # (a hanging ffmpeg/mkvextract waits this long before failing). Lower it
+    # to fail fast on problematic files.
+    extract_timeout_seconds: float = 600.0
     # Audio windows (pillar 3): start/end in minutes, plus end-relative window.
     audio_window_1_start_min: float = 2.5
     audio_window_1_end_min: float = 4.5

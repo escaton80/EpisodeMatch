@@ -231,11 +231,23 @@ class SettingsView(QWidget):
         self._threshold_spin = QSpinBox()
         self._threshold_spin.setRange(50, 100)
         self._threshold_spin.setSuffix(" %")
+        # User feedback: the subtitle extract timeout is adjustable without
+        # editing the config file — lower it to fail fast on hanging tools.
+        self._extract_timeout_spin = QSpinBox()
+        self._extract_timeout_spin.setRange(60, 3600)
+        self._extract_timeout_spin.setSingleStep(30)
+        self._extract_timeout_spin.setSuffix(" s")
+        self._extract_timeout_spin.setToolTip(
+            "Timeout for the subtitle dump/convert tools (ffmpeg, mkvextract, seconv).\n"
+            "A hanging tool waits this long before the file is reported as failed.\n"
+            "Cancelling a scan stops the running tool immediately, regardless."
+        )
         card.add_layout(form_row_grid([
             ("Preferred languages", self._languages_edit),
             ("AV1 preset", self._preset_spin),
             ("AV1 CRF", self._crf_spin),
             ("Auto-accept confidence", self._threshold_spin),
+            ("Extract timeout", self._extract_timeout_spin),
         ]))
         card.add(CaptionLabel("Languages: comma-separated ISO-639-2 codes, most preferred first (e.g. ger, eng)."))
         return card
@@ -276,6 +288,7 @@ class SettingsView(QWidget):
         self._preset_spin.setValue(config.av1_preset)
         self._crf_spin.setValue(config.av1_crf)
         self._threshold_spin.setValue(int(config.matching.auto_accept_confidence * 100))
+        self._extract_timeout_spin.setValue(int(config.extraction.extract_timeout_seconds))
         self._update_naming_preview()
 
     def _update_naming_preview(self) -> None:
@@ -393,6 +406,9 @@ class SettingsView(QWidget):
             # field (pillar weights, thresholds) to defaults on every save.
             config.matching = config.matching.model_copy(
                 update={"auto_accept_confidence": self._threshold_spin.value() / 100.0}
+            )
+            config.extraction = config.extraction.model_copy(
+                update={"extract_timeout_seconds": float(self._extract_timeout_spin.value())}
             )
             self._context.config_store.save(config)
         except EpisodeMatchError as exc:

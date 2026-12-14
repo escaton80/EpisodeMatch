@@ -440,8 +440,11 @@ class NullBackend:
 #: Factory chain, probed in priority order. Each factory receives the shared kwargs;
 #: monkeypatching this tuple lets tests force a "no backend" environment.
 _BACKEND_FACTORIES: tuple[Any, ...] = (
-    lambda language="en-US", bin_dir=None: WinRtOcrBackend(language=language),
+    # User feedback: RapidOCR first — it reads stylized title fonts markedly
+    # better than the Windows OCR (measured), so "auto" must prefer it and
+    # fall back to winrt only when it is unavailable.
     lambda language="en-US", bin_dir=None: RapidOcrBackend(),
+    lambda language="en-US", bin_dir=None: WinRtOcrBackend(language=language),
     lambda language="en-US", bin_dir=None: TesseractBackend(bin_dir=bin_dir, language="eng"),
 )
 
@@ -485,6 +488,7 @@ class OcrEngine:
                     return len(self._preferred)
 
             instances.sort(key=rank)
+        unavailable_preferred: list[str] = []
         for instance in instances:
             try:
                 availability = instance.probe()
@@ -492,8 +496,18 @@ class OcrEngine:
                 logger.debug("OCR backend %s probe crashed: %s", instance.name, exc)
                 continue
             if availability.available:
+                if unavailable_preferred:
+                    # User feedback: a REQUESTED engine that is unavailable
+                    # must be reported, never silently swapped.
+                    logger.warning(
+                        "Requested OCR engine unavailable (%s) — using %s instead",
+                        "; ".join(unavailable_preferred),
+                        instance.name,
+                    )
                 logger.info("Using OCR backend: %s", instance.name)
                 return instance
+            if self._preferred and instance.name in self._preferred:
+                unavailable_preferred.append(f"{instance.name}: {availability.reason}")
             logger.debug("OCR backend %s unavailable: %s", instance.name, availability.reason)
         reasons = "; ".join(i.probe().reason for i in instances)
         logger.warning("No OCR backend available: %s", reasons)

@@ -392,6 +392,7 @@ def _cmd_match(args: argparse.Namespace) -> int:
         use_llm=not args.no_llm,
         local_discdb_root=Path(args.local_discdb) if args.local_discdb else None,
         discdb_url=args.discdb_url,
+        ocr_backend=args.ocr_backend,
     )
     database: CacheDatabase | None = None
     try:
@@ -550,6 +551,12 @@ def build_parser() -> argparse.ArgumentParser:
     match_parser.add_argument("--no-visual", action="store_true", help="disable pillar 4 (title-card OCR)")
     match_parser.add_argument("--no-llm", action="store_true", help="disable pillar 5 (LLM arbiter)")
     match_parser.add_argument("--local-discdb", help="use a local TheDiscDb/data clone instead of GitHub")
+    match_parser.add_argument(
+        "--ocr-backend",
+        choices=["auto", "rapidocr", "winrt"],
+        default=None,
+        help="override the OCR engine for this scan (default: config extraction.ocr_backend)",
+    )
     match_parser.add_argument(
         "--discdb-url",
         help=(

@@ -225,3 +225,33 @@ class TestPyInstallerIconWiring:
         icon, window_image = build_exe._logo_assets(logo)
         assert icon is not None and icon.suffix == ".ico"
         assert window_image is not None and window_image.suffix == ".jpg"
+
+
+    def test_run_pyinstaller_collects_rapidocr(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """User feedback round: the release bundles shipped WITHOUT RapidOCR
+        (a lazily-imported package that PyInstaller's static analysis dropped),
+        so "auto"/"rapidocr" silently degraded to the Windows OCR. The build
+        must collect the whole package (modules + model data files)."""
+        captured: list[list[str]] = []
+
+        def fake_run(command, **kwargs):  # noqa: ANN001, ANN202
+            captured.append(list(command))
+
+            class R:
+                returncode = 0
+
+            return R()
+
+        monkeypatch.setattr(build_exe.subprocess, "run", fake_run)
+        build_exe.run_pyinstaller(
+            "episodematch",
+            console=True,
+            entry="packaging/cli_entry.py",
+            distpath=str(tmp_path / "d"),
+            workpath=str(tmp_path / "w"),
+        )
+        assert captured, "pyinstaller must run"
+        command = captured[0]
+        assert "--collect-all" in command
+        collected = command[command.index("--collect-all") + 1]
+        assert collected == "rapidocr_onnxruntime"
